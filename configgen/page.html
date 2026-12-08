@@ -4,245 +4,538 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>乐享同步 · 配置生成器</title>
+<link rel="icon" href="data:,">
 <style>
   :root {
-    --bg: #f6f7f9;
-    --card: #ffffff;
-    --text: #1f2328;
-    --sub: #6b7280;
-    --border: #e5e7eb;
+    --bg: #f5f6f8;
+    --surface: #ffffff;
+    --surface-2: #f8f9fb;
     --field: #ffffff;
-    --accent: #2563eb;
-    --accent-text: #ffffff;
-    --ok-bg: #ecfdf3;
-    --ok-text: #067647;
-    --err-bg: #fef3f2;
-    --err-text: #b42318;
+    --text: #171a1f;
+    --text-2: #5f6673;
+    --text-3: #8a919e;
+    --border: #e4e7ec;
+    --border-strong: #d0d5dd;
+    --accent: #2f6fed;
+    --accent-hover: #255bd0;
+    --accent-soft: #eef4ff;
+    --focus: rgba(47, 111, 237, .22);
+    --ok: #067647;
+    --ok-soft: #ecfdf3;
+    --err: #b42318;
+    --err-soft: #fef3f2;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --shadow: 0 1px 2px rgba(16, 24, 40, .04);
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #0f1115;
-      --card: #171a21;
-      --text: #e6e8eb;
-      --sub: #9aa3af;
-      --border: #2a2f3a;
-      --field: #10131a;
-      --accent: #3b82f6;
-      --ok-bg: #10281c;
-      --ok-text: #6ee7a8;
-      --err-bg: #2a1516;
-      --err-text: #fca5a5;
+      --bg: #0e1116;
+      --surface: #151922;
+      --surface-2: #11151c;
+      --field: #0f131a;
+      --text: #e8ebf0;
+      --text-2: #a3abb8;
+      --text-3: #7b8493;
+      --border: #252c38;
+      --border-strong: #364152;
+      --accent: #6a9bff;
+      --accent-hover: #84aeff;
+      --accent-soft: #17233a;
+      --focus: rgba(106, 155, 255, .25);
+      --ok: #6ee7a8;
+      --ok-soft: #10281c;
+      --err: #fca5a5;
+      --err-soft: #2a1516;
+      --shadow: 0 1px 2px rgba(0, 0, 0, .18);
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
     margin: 0;
-    padding: 40px 24px 64px;
+    padding: 34px 24px 56px;
     background: var(--bg);
     color: var(--text);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
     font-size: 14px;
     line-height: 1.6;
   }
-  .wrap { max-width: 1040px; margin: 0 auto; }
-  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; letter-spacing: .2px; }
-  .lead { color: var(--sub); margin: 0 0 28px; font-size: 13px; }
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 14px;
-    padding: 24px 26px;
-    margin-bottom: 20px;
-  }
-  .card h2 {
-    font-size: 14px;
-    font-weight: 600;
-    margin: 0 0 18px;
+  body.modal-open { overflow: hidden; }
+  button, input, select { font: inherit; }
+  button { -webkit-tap-highlight-color: transparent; }
+  :focus-visible { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .shell { max-width: 1180px; margin: 0 auto; }
+
+  .masthead {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 24px;
+    margin-bottom: 28px;
   }
-  .tag {
+  .kicker {
+    color: var(--text-3);
     font-size: 11px;
-    font-weight: 400;
-    color: var(--sub);
+    font-weight: 600;
+    letter-spacing: .16em;
+    margin-bottom: 6px;
+  }
+  h1 { font-size: 26px; line-height: 1.25; font-weight: 650; margin: 0 0 8px; letter-spacing: -.02em; }
+  .lead { color: var(--text-2); font-size: 13px; margin: 0; max-width: 640px; }
+  .local-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    flex: none;
+    margin-top: 4px;
+    padding: 5px 10px;
     border: 1px solid var(--border);
     border-radius: 999px;
-    padding: 1px 8px;
-  }
-  .row { display: flex; gap: 14px; align-items: center; }
-  .row + .row { margin-top: 14px; }
-  .grow { flex: 1; min-width: 0; }
-  label.field { display: block; }
-  label.field > span {
-    display: block;
+    color: var(--text-2);
+    background: var(--surface);
     font-size: 12px;
-    color: var(--sub);
+  }
+  .local-badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 320px;
+    gap: 24px;
+    align-items: start;
+  }
+  .main-column, .side-column { display: grid; gap: 20px; min-width: 0; }
+  .side-column { position: sticky; top: 24px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 26px;
+    box-shadow: var(--shadow);
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  h2 { font-size: 15px; line-height: 1.4; font-weight: 650; margin: 0 0 4px; }
+  .card-desc { color: var(--text-2); font-size: 12px; margin: 0; }
+  .tag, .count-badge {
+    flex: none;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--text-2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 9px;
+    background: var(--surface-2);
+  }
+  .count-badge { color: var(--accent); border-color: transparent; background: var(--accent-soft); font-weight: 600; }
+
+  .field { display: block; min-width: 0; }
+  .field-label {
+    display: block;
+    color: var(--text-2);
+    font-size: 12px;
+    font-weight: 550;
     margin-bottom: 7px;
   }
   input[type=text], input[type=password], input[type=number], select {
     width: 100%;
-    padding: 9px 12px;
-    font-size: 13px;
+    min-height: 40px;
+    padding: 8px 12px;
     color: var(--text);
     background: var(--field);
-    border: 1px solid var(--border);
+    border: 1px solid var(--border-strong);
     border-radius: 9px;
     outline: none;
-    font-family: inherit;
+    transition: border-color .15s, box-shadow .15s;
   }
-  input:focus, select:focus { border-color: var(--accent); }
-  input[type=number] { max-width: 110px; }
+  input::placeholder { color: var(--text-3); }
+  input:focus, select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus); }
+  input.invalid, select.invalid { border-color: var(--err); box-shadow: 0 0 0 3px var(--err-soft); }
+  input[type=number] { max-width: 120px; }
   select { cursor: pointer; }
-  button {
-    font-family: inherit;
-    font-size: 13px;
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-height: 38px;
+    padding: 0 14px;
+    border: 1px solid var(--border-strong);
     border-radius: 9px;
-    border: 1px solid var(--border);
-    background: var(--card);
+    background: var(--surface);
     color: var(--text);
-    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 550;
+    white-space: nowrap;
     cursor: pointer;
-    transition: .15s;
+    transition: background .15s, border-color .15s, color .15s, transform .1s;
   }
-  button:hover { border-color: var(--accent); color: var(--accent); }
-  button.primary {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--accent-text);
-    padding: 10px 26px;
-    font-weight: 500;
+  .btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:disabled { opacity: .5; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); color: #fff; }
+  .btn-secondary { background: var(--surface-2); }
+  .btn-quiet { background: transparent; border-color: transparent; color: var(--text-2); }
+  .btn-quiet:hover:not(:disabled) { background: var(--surface-2); border-color: transparent; color: var(--text); }
+  .btn-primary-soft { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+  .btn-primary-soft:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .btn-danger { color: var(--err); }
+  .btn-danger:hover:not(:disabled) { border-color: var(--err); color: var(--err); background: var(--err-soft); }
+  .btn-block { width: 100%; }
+  .btn-small { min-height: 30px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+  .btn-add {
+    width: 100%;
+    min-height: 44px;
+    margin-top: 14px;
+    border-style: dashed;
+    background: transparent;
+    color: var(--text-2);
   }
-  button.primary:hover { opacity: .9; color: var(--accent-text); }
-  button.ghost { padding: 8px 12px; }
-  button.accent { color: var(--accent); border-color: var(--accent); }
-  button.accent:hover { background: var(--accent); color: var(--accent-text); }
-  button.danger { color: var(--err-text); }
-  button.danger:hover { border-color: var(--err-text); color: var(--err-text); }
-  button:disabled { opacity: .5; cursor: not-allowed; }
-  .hint { color: var(--sub); font-size: 12px; margin-top: 10px; }
-  .hint.err { color: var(--err-text); }
-  .hint a { color: var(--accent); text-decoration: none; }
-  .status { font-size: 13px; padding: 10px 14px; border-radius: 9px; margin-top: 16px; display: none; }
-  .status.ok { display: block; background: var(--ok-bg); color: var(--ok-text); }
-  .status.err { display: block; background: var(--err-bg); color: var(--err-text); }
-  .check { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; }
-  .check input { width: 15px; height: 15px; accent-color: var(--accent); }
-  .opts { display: flex; flex-wrap: wrap; gap: 34px; align-items: flex-end; }
+  .btn-add:hover:not(:disabled) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .btn.loading::before {
+    content: "";
+    width: 14px;
+    height: 14px;
+    border: 2px solid currentColor;
+    border-right-color: transparent;
+    border-radius: 50%;
+    animation: spin .7s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  .token-row { display: flex; align-items: center; gap: 8px; }
+  .token-row input { flex: 1; min-width: 160px; }
+  .token-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .token-actions .hint { margin: 0 0 0 4px; }
+  .token-note { margin-top: 10px; }
+  .hint { color: var(--text-3); font-size: 12px; margin-top: 10px; }
+  .hint.err { color: var(--err); }
+
+  .mapping-list { display: grid; gap: 12px; }
+  .mapping-item {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+  }
+  .mapping-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .mapping-title { color: var(--text-2); font-size: 12px; font-weight: 650; letter-spacing: .02em; }
+  .mapping-fields { display: grid; gap: 14px; }
+  .path-row { display: flex; align-items: center; gap: 8px; }
+  .path-row input { flex: 1; min-width: 0; }
+  .row-error { display: none; color: var(--err); font-size: 12px; margin-top: -6px; }
+  .row-error.show { display: block; }
+
+  .number-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .option-list { margin-top: 18px; border-top: 1px solid var(--border); }
+  .toggle-row {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 12px;
+    align-items: start;
+    padding: 15px 0;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+  }
+  .toggle-row input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .switch {
+    position: relative;
+    width: 36px;
+    height: 21px;
+    margin-top: 2px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    transition: background .18s;
+  }
+  .switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .18);
+    transition: transform .18s;
+  }
+  .toggle-row input:checked + .switch { background: var(--accent); }
+  .toggle-row input:checked + .switch::after { transform: translateX(15px); }
+  .toggle-row input:focus-visible + .switch { outline: 3px solid var(--focus); outline-offset: 2px; }
+  .toggle-copy { display: grid; gap: 2px; }
+  .toggle-copy strong { font-size: 13px; font-weight: 550; }
+  .toggle-copy small { color: var(--text-3); font-size: 12px; line-height: 1.5; }
+  .option-hint { margin-top: 14px; }
+
+  .save-card .btn-primary { margin-top: 18px; min-height: 42px; }
+  .save-meta { display: grid; gap: 6px; margin-top: 14px; }
+  .save-state { color: var(--text-3); font-size: 12px; }
+  .save-state.dirty { color: var(--accent); }
+  .config-path {
+    color: var(--text-2);
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+  }
+  .status {
+    display: none;
+    font-size: 12px;
+    line-height: 1.6;
+    padding: 10px 12px;
+    border-radius: 9px;
+    margin-top: 14px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .status.ok { display: block; background: var(--ok-soft); color: var(--ok); }
+  .status.err { display: block; background: var(--err-soft); color: var(--err); }
+  .preview { margin-top: 14px; border-top: 1px solid var(--border); padding-top: 12px; }
+  .preview summary { color: var(--text-2); font-size: 12px; cursor: pointer; }
+  .preview-head { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; color: var(--text-3); font-family: var(--mono); font-size: 11px; }
   pre {
-    margin: 16px 0 0;
-    padding: 16px 18px;
+    margin: 8px 0 0;
+    padding: 14px;
+    max-height: 280px;
+    overflow: auto;
     background: var(--field);
     border: 1px solid var(--border);
-    border-radius: 10px;
+    border-radius: 9px;
     font-family: var(--mono);
-    font-size: 12px;
+    font-size: 11px;
     line-height: 1.7;
-    overflow-x: auto;
     white-space: pre;
-    display: none;
   }
-  .head-grid { display: flex; gap: 14px; margin-bottom: 9px; }
-  .head-grid span { font-size: 12px; color: var(--sub); }
-  .footer { display: flex; align-items: center; gap: 16px; }
-  .path { color: var(--sub); font-size: 12px; font-family: var(--mono); }
-  .modal { position: fixed; inset: 0; background: rgba(15,17,21,.45); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50; }
+  .page-footer { color: var(--text-3); font-size: 12px; text-align: center; margin-top: 28px; }
+
+  .modal {
+    position: fixed;
+    inset: 0;
+    z-index: 50;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(8, 12, 20, .55);
+    backdrop-filter: blur(4px);
+  }
   .modal.open { display: flex; }
-  .modal-card { width: 660px; max-width: 100%; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; }
-  .modal-card h3 { font-size: 14px; font-weight: 600; margin: 0 0 16px; }
-  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  .chips button { padding: 5px 12px; font-size: 12px; }
-  .dir-list { height: 292px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--field); padding: 6px; margin-top: 12px; }
-  .dir-item { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: 7px; font-size: 13px; cursor: pointer; }
-  .dir-item:hover { background: var(--bg); }
-  .dir-item svg { flex: none; color: var(--sub); }
+  .modal-card {
+    width: 720px;
+    max-width: 100%;
+    max-height: calc(100vh - 48px);
+    overflow: auto;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 26px;
+    box-shadow: 0 24px 70px rgba(0, 0, 0, .22);
+  }
+  .modal-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; }
+  .modal-head h3 { font-size: 16px; font-weight: 650; margin: 0 0 4px; }
+  .dir-path-row { display: flex; gap: 8px; }
+  .dir-path-row input { flex: 1; min-width: 0; }
+  .chips { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
+  .chips .btn { min-height: 30px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+  .chips .btn.active { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+  .dir-list {
+    height: 320px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--field);
+    padding: 6px;
+    margin-top: 14px;
+  }
+  .dir-item {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    min-height: 36px;
+    padding: 7px 10px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+    cursor: pointer;
+  }
+  .dir-item:hover, .dir-item:focus-visible { background: var(--accent-soft); color: var(--accent); }
+  .dir-item svg { flex: none; color: var(--text-3); }
   .dir-item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .dir-empty { color: var(--sub); font-size: 12px; padding: 14px 10px; }
+  .dir-empty { color: var(--text-3); font-size: 12px; padding: 16px 10px; }
   .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
-  .modal-foot .acts { display: flex; gap: 10px; flex: none; }
+  .path { color: var(--text-3); font-size: 11px; font-family: var(--mono); overflow-wrap: anywhere; }
+  .modal-foot .acts { display: flex; gap: 8px; flex: none; }
+
+  @media (max-width: 960px) {
+    .layout { grid-template-columns: 1fr; }
+    .side-column { position: static; grid-template-columns: 1fr 1fr; align-items: start; }
+  }
+  @media (max-width: 680px) {
+    body { padding: 24px 16px 44px; }
+    .masthead { flex-direction: column; gap: 14px; margin-bottom: 22px; }
+    .layout { gap: 16px; }
+    .main-column, .side-column { gap: 16px; }
+    .side-column { grid-template-columns: 1fr; }
+    .card { padding: 20px; border-radius: 14px; }
+    .token-row { flex-wrap: wrap; }
+    .token-row input { flex-basis: 100%; }
+    .token-actions { align-items: flex-start; flex-direction: column; }
+    .token-actions .hint { margin-left: 0; }
+    .mapping-item { padding: 15px; }
+    .modal { padding: 12px; }
+    .modal-card { padding: 20px; max-height: calc(100vh - 24px); }
+    .modal-foot { flex-direction: column; align-items: stretch; }
+    .modal-foot .acts { justify-content: flex-end; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <h1>乐享同步 · 配置生成器</h1>
-  <p class="lead">左侧填写本地目录，右侧选择云端知识库，保存后写入 lexiang-sync 的配置文件。</p>
+<div class="shell" id="app">
+  <header class="masthead">
+    <div>
+      <div class="kicker">LEXIANG SYNC</div>
+      <h1>配置生成器</h1>
+      <p class="lead">把本地目录映射到乐享知识库。配置保存在本机，可直接用于 lexiang-sync。</p>
+    </div>
+    <span class="local-badge"><span class="dot"></span>本地运行</span>
+  </header>
 
-  <div class="card">
-    <h2>访问令牌 <span class="tag">用于拉取云端知识库</span></h2>
-    <div class="row">
-      <div class="grow">
+  <div class="layout">
+    <main class="main-column">
+      <section class="card" aria-labelledby="kbTitle">
+        <div class="card-head">
+          <div>
+            <h2 id="kbTitle">连接知识库</h2>
+            <p class="card-desc">填写访问令牌后，自动加载账号可见的团队与知识库。</p>
+          </div>
+          <span class="tag">访问令牌</span>
+        </div>
         <label class="field">
-          <span>Token</span>
-          <input id="token" type="password" placeholder="lxmcp_...">
+          <span class="field-label">Token</span>
+          <span class="token-row">
+            <input id="token" type="password" placeholder="lxmcp_..." autocomplete="off" spellcheck="false">
+            <button class="btn btn-quiet" id="toggleToken" type="button">显示</button>
+            <button class="btn btn-secondary" id="refreshKb" type="button">刷新知识库</button>
+          </span>
         </label>
-      </div>
-      <button class="ghost" id="toggleToken" type="button">显示</button>
-      <button class="ghost" id="refreshKb" type="button">刷新知识库</button>
-    </div>
-    <div class="row">
-      <button class="accent" id="getToken" type="button">获取凭据</button>
-      <button class="ghost" id="pasteToken" type="button">粘贴填入</button>
-      <span class="hint" id="tokenHint" style="margin:0">在凭据页面登录后复制 lxmcp_ 开头的令牌</span>
-    </div>
-    <div class="hint">留空时不会自动拉取；填写后自动加载全部团队下的知识库。</div>
-    <div class="status" id="kbStatus"></div>
+        <div class="token-actions">
+          <button class="btn btn-primary-soft" id="getToken" type="button">获取凭据</button>
+          <button class="btn btn-quiet" id="pasteToken" type="button">粘贴填入</button>
+          <span class="hint" id="tokenHint">在凭据页面登录后复制 lxmcp_ 开头的令牌。</span>
+        </div>
+        <div class="hint token-note">令牌仅用于调用乐享 MCP 网关，页面不会写入浏览器存储。</div>
+        <div class="status" id="kbStatus" role="status" aria-live="polite"></div>
+      </section>
+
+      <section class="card" aria-labelledby="mapTitle">
+        <div class="card-head">
+          <div>
+            <h2 id="mapTitle">目录映射</h2>
+            <p class="card-desc">每组「本地目录 → 云端知识库」，可添加多组。</p>
+          </div>
+          <span class="count-badge" id="rowCount">1 组</span>
+        </div>
+        <div class="mapping-list" id="rows"></div>
+        <button class="btn btn-add" id="addRow" type="button">添加目录映射</button>
+      </section>
+    </main>
+
+    <aside class="side-column">
+      <section class="card" aria-labelledby="optTitle">
+        <div class="card-head">
+          <div>
+            <h2 id="optTitle">同步选项</h2>
+            <p class="card-desc">对全部映射生效。</p>
+          </div>
+        </div>
+        <div class="number-grid">
+          <label class="field">
+            <span class="field-label">扫描间隔（秒）</span>
+            <input id="poll" type="number" min="1" value="1">
+          </label>
+          <label class="field">
+            <span class="field-label">传输线程数</span>
+            <input id="threads" type="number" min="1" max="32" value="3">
+          </label>
+        </div>
+        <div class="option-list">
+          <label class="toggle-row">
+            <input id="md5" type="checkbox">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="toggle-copy">
+              <strong>MD5 内容校验</strong>
+              <small>内容未变化时跳过上传，避免冗余版本。</small>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <input id="syncExisting" type="checkbox">
+            <span class="switch" aria-hidden="true"></span>
+            <span class="toggle-copy">
+              <strong>启动时上传已有文件</strong>
+              <small>首次启动先同步存量文件，之后再增量更新。</small>
+            </span>
+          </label>
+        </div>
+        <p class="hint option-hint">线程数范围 1–32，默认 3。队列始终按文件体积从小到大出队。</p>
+      </section>
+
+      <section class="card save-card" aria-labelledby="saveTitle">
+        <h2 id="saveTitle">保存配置</h2>
+        <p class="card-desc">写入前会自动备份原配置为 .bak。</p>
+        <button class="btn btn-primary btn-block" id="save" type="button">保存配置</button>
+        <div class="save-meta">
+          <span class="save-state" id="saveState">没有未保存的修改</span>
+          <span class="config-path" id="cfgPath"></span>
+        </div>
+        <div class="status" id="saveStatus" role="status" aria-live="polite"></div>
+        <details class="preview" id="previewBox" hidden>
+          <summary>查看上次保存的配置</summary>
+          <div class="preview-head">
+            <span>config.json</span>
+            <button class="btn btn-quiet btn-small" id="copyConfig" type="button">复制</button>
+          </div>
+          <pre id="preview"></pre>
+        </details>
+      </section>
+    </aside>
   </div>
 
-  <div class="card">
-    <h2>目录映射 <span class="tag">本地目录 → 云端知识库</span></h2>
-    <div class="head-grid">
-      <span style="flex:1.35">本地目录</span>
-      <span style="flex:1">云端知识库</span>
-      <span style="width:56px"></span>
-    </div>
-    <div id="rows"></div>
-    <div class="row" style="margin-top:18px">
-      <button id="addRow" type="button">+ 添加一行映射</button>
-    </div>
-  </div>
-
-  <div class="card">
-    <h2>同步选项</h2>
-    <div class="opts">
-      <label class="field">
-        <span>扫描间隔（秒）</span>
-        <input id="poll" type="number" min="1" value="1">
-      </label>
-      <label class="field">
-        <span>传输线程数</span>
-        <input id="threads" type="number" min="1" max="32" value="3">
-      </label>
-      <label class="check"><input id="md5" type="checkbox"> 开启 MD5 内容校验</label>
-      <label class="check"><input id="syncExisting" type="checkbox"> 启动时上传目录中已有文件</label>
-    </div>
-    <div class="hint">传输线程数：同一任务并发上传的文件数，1-32，默认 3；队列始终按文件体积从小到大出队。MD5 校验：内容未变化的文件（删除后原样重建）自动跳过。全量上传：勾选后启动时会先传一遍存量文件，之后照常增量。</div>
-  </div>
-
-  <div class="card">
-    <div class="footer">
-      <button class="primary" id="save" type="button">保存配置</button>
-      <span class="path" id="cfgPath"></span>
-    </div>
-    <div class="status" id="saveStatus"></div>
-    <pre id="preview"></pre>
-  </div>
+  <footer class="page-footer">配置仅保存在本机；访问令牌用于调用乐享 MCP 网关。</footer>
 </div>
 
-<div class="modal" id="picker">
+<div class="modal" id="picker" role="dialog" aria-modal="true" aria-labelledby="pickerTitle">
   <div class="modal-card">
-    <h3>选择本地目录</h3>
-    <div class="row" style="gap:8px">
-      <div class="grow"><input id="dirPath" type="text" placeholder="输入或粘贴绝对路径，回车跳转"></div>
-      <button class="ghost" id="dirGo" type="button">前往</button>
+    <div class="modal-head">
+      <div>
+        <h3 id="pickerTitle">选择本地目录</h3>
+        <p class="card-desc">仅处理所选目录的直属文件，不包含子目录。</p>
+      </div>
+      <button class="btn btn-quiet btn-small" id="dirCancelTop" type="button" aria-label="关闭目录选择">关闭</button>
+    </div>
+    <div class="dir-path-row">
+      <input id="dirPath" type="text" placeholder="输入或粘贴绝对路径，回车跳转" autocomplete="off" spellcheck="false">
+      <button class="btn btn-secondary" id="dirGo" type="button">前往</button>
     </div>
     <div class="chips" id="dirDrives"></div>
-    <div class="dir-list" id="dirList"></div>
+    <div class="dir-list" id="dirList" aria-live="polite"></div>
     <div class="modal-foot">
       <span class="path" id="dirTip"></span>
       <span class="acts">
-        <button class="ghost" id="dirCancel" type="button">取消</button>
-        <button class="primary" id="dirOk" type="button">选择此目录</button>
+        <button class="btn btn-quiet" id="dirCancel" type="button">取消</button>
+        <button class="btn btn-primary" id="dirOk" type="button">选择此目录</button>
       </span>
     </div>
   </div>
@@ -251,10 +544,43 @@
 <script>
 const $ = id => document.getElementById(id);
 let kbItems = [];
+let rowSeq = 0;
+let dirty = false;
+let saving = false;
+let lastConfig = '';
+let pickTarget = null;
+let curDir = '';
+let dirReqSeq = 0;
 
 function setStatus(el, kind, msg) {
   el.className = 'status ' + kind;
   el.textContent = msg;
+}
+
+function setButtonLoading(btn, loading, text) {
+  if (loading) {
+    if (!btn.dataset.originalText) btn.dataset.originalText = btn.textContent;
+    btn.textContent = text || '处理中…';
+    btn.classList.add('loading');
+    btn.disabled = true;
+  } else {
+    btn.textContent = btn.dataset.originalText || btn.textContent;
+    btn.classList.remove('loading');
+    btn.disabled = false;
+    delete btn.dataset.originalText;
+  }
+}
+
+function updateSaveState() {
+  $('saveState').textContent = saving ? '正在保存…' : (dirty ? '有未保存的修改' : '没有未保存的修改');
+  $('saveState').classList.toggle('dirty', dirty && !saving);
+}
+
+function markDirty() {
+  if (!dirty) {
+    dirty = true;
+    updateSaveState();
+  }
 }
 
 function fillSelect(sel, items, selectedId) {
@@ -263,13 +589,26 @@ function fillSelect(sel, items, selectedId) {
   ph.value = '';
   ph.textContent = items.length ? '请选择知识库' : '（暂无可用知识库）';
   sel.appendChild(ph);
+
+  const groups = new Map();
   items.forEach(it => {
-    const o = document.createElement('option');
-    o.value = it.root_entry_id;
-    o.textContent = it.team + ' / ' + it.space;
-    o.dataset.name = it.space;
-    sel.appendChild(o);
+    if (!groups.has(it.team)) groups.set(it.team, []);
+    groups.get(it.team).push(it);
   });
+  groups.forEach((list, team) => {
+    const og = document.createElement('optgroup');
+    og.label = team || '未分组';
+    list.forEach(it => {
+      const o = document.createElement('option');
+      o.value = it.root_entry_id;
+      o.textContent = it.space;
+      o.dataset.name = it.space;
+      o.title = (team || '未分组') + ' / ' + it.space;
+      og.appendChild(o);
+    });
+    sel.appendChild(og);
+  });
+
   if (selectedId) {
     const exists = items.some(it => it.root_entry_id === selectedId);
     if (exists) {
@@ -284,62 +623,131 @@ function fillSelect(sel, items, selectedId) {
   }
 }
 
+function renumberRows() {
+  const rows = Array.from($('rows').children);
+  rows.forEach((row, i) => {
+    row.querySelector('.mapping-title').textContent = '映射 ' + String(i + 1).padStart(2, '0');
+    const btn = row.querySelector('.btn-remove');
+    btn.disabled = rows.length === 1;
+    btn.title = rows.length === 1 ? '至少保留一组映射' : '移除该映射';
+  });
+  $('rowCount').textContent = rows.length + ' 组';
+}
+
+function setRowError(row, msg) {
+  const err = row.querySelector('.row-error');
+  err.textContent = msg || '';
+  err.classList.toggle('show', !!msg);
+  row.querySelectorAll('input, select').forEach(el => el.classList.remove('invalid'));
+}
+
 function addRow(data = {}) {
-  const wrap = document.createElement('div');
-  wrap.className = 'row';
+  rowSeq++;
+  const n = rowSeq;
+  const wrap = document.createElement('article');
+  wrap.className = 'mapping-item';
+  wrap.innerHTML = `
+    <div class="mapping-head">
+      <span class="mapping-title">映射 ${String(n).padStart(2, '0')}</span>
+      <button type="button" class="btn btn-quiet btn-small btn-danger btn-remove">移除</button>
+    </div>
+    <div class="mapping-fields">
+      <label class="field">
+        <span class="field-label">本地目录</span>
+        <span class="path-row">
+          <input type="text" class="path-input" placeholder="粘贴绝对路径，或点击浏览" autocomplete="off" spellcheck="false">
+          <button type="button" class="btn btn-secondary btn-browse">浏览</button>
+        </span>
+      </label>
+      <label class="field">
+        <span class="field-label">云端知识库</span>
+        <select class="kb-select"></select>
+      </label>
+      <span class="row-error"></span>
+    </div>`;
 
-  const pathWrap = document.createElement('div');
-  pathWrap.className = 'grow';
-  pathWrap.style.flex = '1.35';
-  pathWrap.style.display = 'flex';
-  pathWrap.style.gap = '8px';
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.placeholder = '粘贴路径，或点右侧选择';
+  const input = wrap.querySelector('.path-input');
   input.value = data.watch_dir || '';
-  input.style.minWidth = '0';
-  const pick = document.createElement('button');
-  pick.type = 'button';
-  pick.className = 'ghost';
-  pick.textContent = '选择目录';
-  pick.style.whiteSpace = 'nowrap';
-  pick.onclick = () => openPicker(input);
-  pathWrap.appendChild(input);
-  pathWrap.appendChild(pick);
-
-  const selWrap = document.createElement('div');
-  selWrap.className = 'grow';
-  const sel = document.createElement('select');
+  input.setAttribute('aria-label', '映射 ' + n + ' 的本地目录');
+  const sel = wrap.querySelector('.kb-select');
+  sel.setAttribute('aria-label', '映射 ' + n + ' 的云端知识库');
   fillSelect(sel, kbItems, data.parent_entry_id || '');
-  selWrap.appendChild(sel);
 
-  const del = document.createElement('button');
-  del.type = 'button';
-  del.className = 'danger ghost';
-  del.textContent = '删除';
-  del.style.width = '56px';
-  del.onclick = () => {
+  wrap.querySelector('.btn-browse').onclick = () => openPicker(input);
+  wrap.querySelector('.btn-remove').onclick = () => {
     if ($('rows').children.length === 1) {
       input.value = '';
       sel.value = '';
+      setRowError(wrap, '');
+      markDirty();
       return;
     }
     wrap.remove();
+    renumberRows();
+    markDirty();
   };
+  [input, sel].forEach(el => el.addEventListener('input', () => setRowError(wrap, '')));
 
-  wrap.appendChild(pathWrap);
-  wrap.appendChild(selWrap);
-  wrap.appendChild(del);
   $('rows').appendChild(wrap);
+  renumberRows();
+  return wrap;
+}
+
+function validateRows() {
+  const rows = Array.from($('rows').children);
+  const seen = new Set();
+  let firstInvalid = null;
+
+  rows.forEach(row => {
+    const path = row.querySelector('.path-input');
+    const sel = row.querySelector('.kb-select');
+    const err = row.querySelector('.row-error');
+    path.classList.remove('invalid');
+    sel.classList.remove('invalid');
+    err.textContent = '';
+    err.classList.remove('show');
+
+    const p = path.value.trim();
+    let msg = '';
+    if (!p) {
+      msg = '请填写本地目录';
+      path.classList.add('invalid');
+    } else if (!sel.value) {
+      msg = '请选择云端知识库';
+      sel.classList.add('invalid');
+    } else {
+      const key = p.toLowerCase();
+      if (seen.has(key)) {
+        msg = '该目录已存在于其它映射中';
+        path.classList.add('invalid');
+      } else {
+        seen.add(key);
+      }
+    }
+    if (msg) {
+      err.textContent = msg;
+      err.classList.add('show');
+      if (!firstInvalid) firstInvalid = row;
+    }
+  });
+
+  if (firstInvalid) {
+    firstInvalid.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    const field = firstInvalid.querySelector('.invalid');
+    if (field) field.focus({ preventScroll: true });
+  }
+  return !firstInvalid;
 }
 
 async function loadKBs() {
   const token = $('token').value.trim();
   if (!token) {
     setStatus($('kbStatus'), 'err', '请先填写访问令牌');
+    $('token').focus();
     return;
   }
   setStatus($('kbStatus'), 'ok', '正在拉取知识库…');
+  setButtonLoading($('refreshKb'), true, '拉取中…');
   try {
     const r = await fetch('/api/kbs', {
       method: 'POST',
@@ -351,17 +759,30 @@ async function loadKBs() {
     kbItems = j.items || [];
     const groups = new Set(kbItems.map(i => i.team));
     setStatus($('kbStatus'), 'ok', '已加载 ' + kbItems.length + ' 个知识库，来自 ' + groups.size + ' 个团队');
-    // 重填所有已存在的下拉框，保留已选值
     Array.from($('rows').children).forEach(row => {
       const sel = row.querySelector('select');
       fillSelect(sel, kbItems, sel.value);
     });
   } catch (e) {
     setStatus($('kbStatus'), 'err', e.message);
+  } finally {
+    setButtonLoading($('refreshKb'), false);
   }
 }
 
 async function save() {
+  if (saving) return;
+  const token = $('token').value.trim();
+  if (!token) {
+    setStatus($('saveStatus'), 'err', '请先填写访问令牌');
+    $('token').focus();
+    return;
+  }
+  if (!validateRows()) {
+    setStatus($('saveStatus'), 'err', '请先修正目录映射中的问题');
+    return;
+  }
+
   const rows = Array.from($('rows').children).map(row => {
     const input = row.querySelector('input[type=text]');
     const sel = row.querySelector('select');
@@ -371,19 +792,17 @@ async function save() {
       parent_entry_id: sel.value,
       name: (opt && opt.dataset && opt.dataset.name) ? opt.dataset.name : ''
     };
-  }).filter(r => r.watch_dir || r.parent_entry_id);
+  });
 
-  if (!rows.length) {
-    setStatus($('saveStatus'), 'err', '至少填写一组目录映射');
-    return;
-  }
-  $('save').disabled = true;
+  saving = true;
+  setButtonLoading($('save'), true, '保存中…');
+  updateSaveState();
   try {
     const r = await fetch('/api/save', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        token: $('token').value.trim(),
+        token,
         poll_interval: parseInt($('poll').value, 10) || 1,
         threads: parseInt($('threads').value, 10) || 3,
         md5_check: $('md5').checked,
@@ -393,13 +812,18 @@ async function save() {
     });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || '保存失败');
+    dirty = false;
+    lastConfig = j.content || '';
     setStatus($('saveStatus'), 'ok', '已写入 ' + j.path + '（' + j.count + ' 组映射，原配置已备份为 .bak）');
-    $('preview').textContent = j.content;
-    $('preview').style.display = 'block';
+    $('preview').textContent = lastConfig;
+    $('previewBox').hidden = false;
+    $('cfgPath').textContent = j.path || '';
   } catch (e) {
     setStatus($('saveStatus'), 'err', e.message);
   } finally {
-    $('save').disabled = false;
+    saving = false;
+    setButtonLoading($('save'), false);
+    updateSaveState();
   }
 }
 
@@ -414,13 +838,13 @@ async function init() {
     $('syncExisting').checked = !!j.sync_existing;
     $('cfgPath').textContent = j.config_path || '';
     (j.jobs && j.jobs.length ? j.jobs : [{}]).forEach(addRow);
-    if ($('token').value) {
-      await loadKBs();
-    }
+    if ($('token').value) await loadKBs();
   } catch (e) {
     addRow({});
     setStatus($('kbStatus'), 'err', '读取现有配置失败：' + e.message);
   }
+  dirty = false;
+  updateSaveState();
 }
 
 $('addRow').onclick = () => addRow({});
@@ -432,6 +856,7 @@ $('toggleToken').onclick = () => {
   t.type = show ? 'text' : 'password';
   $('toggleToken').textContent = show ? '隐藏' : '显示';
 };
+
 const CLAW_URL = 'https://lexiangla.com/ai/claw';
 
 function setTokenHint(msg, isErr) {
@@ -469,20 +894,20 @@ $('pasteToken').onclick = async () => {
   }
 };
 
-const FOLDER_ICON = '<svg width="14" height="12" viewBox="0 0 14 12" fill="none"><path d="M1 2.6A1.6 1.6 0 0 1 2.6 1h3.1l1.2 1.5h4.5A1.6 1.6 0 0 1 13 4.1v5.3A1.6 1.6 0 0 1 11.4 11H2.6A1.6 1.6 0 0 1 1 9.4V2.6Z" stroke="currentColor" stroke-width="1"/></svg>';
-const UP_ICON = '<svg width="14" height="12" viewBox="0 0 14 12" fill="none"><path d="M7 10.5V2.2M7 2.2 3.2 6M7 2.2 10.8 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-
-let pickTarget = null;
-let curDir = '';
+const FOLDER_ICON = '<svg width="14" height="12" viewBox="0 0 14 12" fill="none" aria-hidden="true"><path d="M1 2.6A1.6 1.6 0 0 1 2.6 1h3.1l1.2 1.5h4.5A1.6 1.6 0 0 1 13 4.1v5.3A1.6 1.6 0 0 1 11.4 11H2.6A1.6 1.6 0 0 1 1 9.4V2.6Z" stroke="currentColor" stroke-width="1"/></svg>';
+const UP_ICON = '<svg width="14" height="12" viewBox="0 0 14 12" fill="none" aria-hidden="true"><path d="M7 10.5V2.2M7 2.2 3.2 6M7 2.2 10.8 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 function openPicker(input) {
   pickTarget = input;
   $('picker').classList.add('open');
+  document.body.classList.add('modal-open');
   loadDir(input.value.trim());
+  setTimeout(() => $('dirPath').focus(), 0);
 }
 
 function closePicker() {
   $('picker').classList.remove('open');
+  document.body.classList.remove('modal-open');
   pickTarget = null;
 }
 
@@ -492,7 +917,11 @@ function renderDrives(drives) {
   drives.forEach(d => {
     const b = document.createElement('button');
     b.type = 'button';
+    b.className = 'btn btn-quiet';
     b.textContent = d.name;
+    const active = !!curDir && curDir.toLowerCase().startsWith(d.path.toLowerCase());
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', active ? 'true' : 'false');
     b.onclick = () => loadDir(d.path);
     box.appendChild(b);
   });
@@ -512,12 +941,13 @@ function renderDirs(dirs, parent) {
     return;
   }
   items.forEach(it => {
-    const row = document.createElement('div');
+    const row = document.createElement('button');
+    row.type = 'button';
     row.className = 'dir-item';
     row.innerHTML = it.up ? UP_ICON : FOLDER_ICON;
     const nm = document.createElement('span');
     nm.className = 'nm';
-    nm.textContent = it.name;
+    nm.textContent = it.up ? '上一级' : it.name;
     row.appendChild(nm);
     row.onclick = () => loadDir(it.path);
     box.appendChild(row);
@@ -525,18 +955,42 @@ function renderDirs(dirs, parent) {
 }
 
 async function loadDir(path) {
-  const url = '/api/dirs' + (path ? '?path=' + encodeURIComponent(path) : '');
+  const seq = ++dirReqSeq;
+  const list = $('dirList');
+  curDir = '';
+  list.innerHTML = '<div class="dir-empty">正在读取目录…</div>';
+  $('dirOk').disabled = true;
+  $('dirTip').textContent = '';
   try {
+    const url = '/api/dirs' + (path ? '?path=' + encodeURIComponent(path) : '');
     const r = await fetch(url);
     const j = await r.json();
+    if (seq !== dirReqSeq) return;
     if (!r.ok) throw new Error(j.error || '读取失败');
     curDir = j.path || '';
     $('dirPath').value = curDir;
     renderDrives(j.drives || []);
+    if (j.error) {
+      list.innerHTML = '';
+      const e = document.createElement('div');
+      e.className = 'dir-empty';
+      e.textContent = j.error;
+      list.appendChild(e);
+      $('dirTip').textContent = j.error;
+      return;
+    }
     renderDirs(j.dirs || [], j.parent || '');
-    $('dirTip').textContent = j.error ? j.error : (curDir || '请选择磁盘');
+    $('dirTip').textContent = curDir || '请选择磁盘';
   } catch (e) {
+    if (seq !== dirReqSeq) return;
+    list.innerHTML = '';
+    const d = document.createElement('div');
+    d.className = 'dir-empty';
+    d.textContent = e.message;
+    list.appendChild(d);
     $('dirTip').textContent = e.message;
+  } finally {
+    if (seq === dirReqSeq) $('dirOk').disabled = !curDir;
   }
 }
 
@@ -545,14 +999,53 @@ $('dirPath').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); loadDir($('dirPath').value.trim()); }
 });
 $('dirCancel').onclick = closePicker;
+$('dirCancelTop').onclick = closePicker;
 $('dirOk').onclick = () => {
-  if (pickTarget && curDir) pickTarget.value = curDir;
+  if (pickTarget && curDir) {
+    pickTarget.value = curDir;
+    markDirty();
+  }
   closePicker();
 };
 $('picker').addEventListener('click', e => { if (e.target === $('picker')) closePicker(); });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') closePicker(); });
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') closePicker();
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+    e.preventDefault();
+    save();
+  }
+});
 
-$('token').addEventListener('change', loadKBs);
+$('copyConfig').onclick = async () => {
+  if (!lastConfig) return;
+  try {
+    await navigator.clipboard.writeText(lastConfig);
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = lastConfig;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  $('copyConfig').textContent = '已复制';
+  setTimeout(() => { $('copyConfig').textContent = '复制'; }, 1600);
+};
+
+document.addEventListener('input', e => {
+  if (e.target.closest('#picker')) return;
+  if (e.target.matches('input, select')) markDirty();
+});
+document.addEventListener('change', e => {
+  if (e.target.closest('#picker')) return;
+  if (e.target.matches('input, select')) markDirty();
+});
+$('token').addEventListener('change', () => {
+  if ($('token').value.trim()) loadKBs();
+});
+
 init();
 </script>
 </body>
