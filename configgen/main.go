@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 )
@@ -54,10 +55,10 @@ type Config struct {
 }
 
 type kbitem struct {
-	Team          string `json:"team"`
-	Space         string `json:"space"`
-	SpaceID       string `json:"space_id"`
-	RootEntryID   string `json:"root_entry_id"`
+	Team        string `json:"team"`
+	Space       string `json:"space"`
+	SpaceID     string `json:"space_id"`
+	RootEntryID string `json:"root_entry_id"`
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +343,85 @@ func (s *server) handleKBs(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"items": items})
 }
 
+// dirEntry 目录浏览返回的一个条目（磁盘或子目录）。
+type dirEntry struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+// listDrives 列出可用磁盘根（Windows 下从 C 开始，跳过软驱盘符）。
+func listDrives() []dirEntry {
+	var out []dirEntry
+	if runtime.GOOS == "windows" {
+		for c := 'C'; c <= 'Z'; c++ {
+			root := string(c) + ":\\"
+			if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+				out = append(out, dirEntry{Name: string(c) + ":", Path: root})
+			}
+		}
+	}
+	if len(out) == 0 {
+		if home, err := os.UserHomeDir(); err == nil {
+			out = append(out, dirEntry{Name: "用户目录", Path: home})
+		}
+		out = append(out, dirEntry{Name: "根目录", Path: string(filepath.Separator)})
+	}
+	return out
+}
+
+// parentOf 返回上级目录；已经是根时返回空串。
+func parentOf(p string) string {
+	parent := filepath.Dir(p)
+	if parent == p {
+		return ""
+	}
+	return parent
+}
+
+// GET /api/dirs —— 浏览本地目录，供页面「选择目录」使用。
+// path 为空时只返回磁盘列表。
+func (s *server) handleDirs(w http.ResponseWriter, r *http.Request) {
+	p := strings.TrimSpace(r.URL.Query().Get("path"))
+	drives := listDrives()
+	if p == "" {
+		writeJSON(w, 200, map[string]any{"path": "", "parent": "", "drives": drives, "dirs": []dirEntry{}})
+		return
+	}
+	if !filepath.IsAbs(p) {
+		writeJSON(w, 400, map[string]any{"error": "需要绝对路径"})
+		return
+	}
+	p = filepath.Clean(p)
+	ents, err := os.ReadDir(p)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{
+			"path": p, "parent": parentOf(p), "drives": drives, "dirs": []dirEntry{},
+			"error": "无法读取该目录：" + err.Error(),
+		})
+		return
+	}
+	dirs := make([]dirEntry, 0, len(ents))
+	for _, e := range ents {
+		if !e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "$") {
+			continue
+		}
+		dirs = append(dirs, dirEntry{Name: name, Path: filepath.Join(p, name)})
+		if len(dirs) >= 500 {
+			break
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.ToLower(dirs[i].Name) < strings.ToLower(dirs[j].Name)
+	})
+	writeJSON(w, 200, map[string]any{
+		"path": p, "parent": parentOf(p), "drives": drives, "dirs": dirs,
+	})
+}
+
 // POST /api/save —— 生成并写入 config.json
 func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
 	var in struct {
@@ -447,6 +527,7 @@ func main() {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/existing", s.handleExisting)
 	mux.HandleFunc("/api/kbs", s.handleKBs)
+	mux.HandleFunc("/api/dirs", s.handleDirs)
 	mux.HandleFunc("/api/save", s.handleSave)
 
 	url := "http://" + *addr + "/"

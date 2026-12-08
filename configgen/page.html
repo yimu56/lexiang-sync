@@ -147,6 +147,20 @@
   .head-grid span { font-size: 12px; color: var(--sub); }
   .footer { display: flex; align-items: center; gap: 16px; }
   .path { color: var(--sub); font-size: 12px; font-family: var(--mono); }
+  .modal { position: fixed; inset: 0; background: rgba(15,17,21,.45); display: none; align-items: center; justify-content: center; padding: 24px; z-index: 50; }
+  .modal.open { display: flex; }
+  .modal-card { width: 660px; max-width: 100%; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 22px 24px; }
+  .modal-card h3 { font-size: 14px; font-weight: 600; margin: 0 0 16px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .chips button { padding: 5px 12px; font-size: 12px; }
+  .dir-list { height: 292px; overflow-y: auto; border: 1px solid var(--border); border-radius: 10px; background: var(--field); padding: 6px; margin-top: 12px; }
+  .dir-item { display: flex; align-items: center; gap: 9px; padding: 7px 10px; border-radius: 7px; font-size: 13px; cursor: pointer; }
+  .dir-item:hover { background: var(--bg); }
+  .dir-item svg { flex: none; color: var(--sub); }
+  .dir-item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .dir-empty { color: var(--sub); font-size: 12px; padding: 14px 10px; }
+  .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
+  .modal-foot .acts { display: flex; gap: 10px; flex: none; }
 </style>
 </head>
 <body>
@@ -211,6 +225,25 @@
   </div>
 </div>
 
+<div class="modal" id="picker">
+  <div class="modal-card">
+    <h3>选择本地目录</h3>
+    <div class="row" style="gap:8px">
+      <div class="grow"><input id="dirPath" type="text" placeholder="输入或粘贴绝对路径，回车跳转"></div>
+      <button class="ghost" id="dirGo" type="button">前往</button>
+    </div>
+    <div class="chips" id="dirDrives"></div>
+    <div class="dir-list" id="dirList"></div>
+    <div class="modal-foot">
+      <span class="path" id="dirTip"></span>
+      <span class="acts">
+        <button class="ghost" id="dirCancel" type="button">取消</button>
+        <button class="primary" id="dirOk" type="button">选择此目录</button>
+      </span>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
 let kbItems = [];
@@ -222,16 +255,9 @@ function setStatus(el, kind, msg) {
 
 function fillSelect(sel, items, selectedId) {
   sel.innerHTML = '';
-  if (!items.length) {
-    const o = document.createElement('option');
-    o.value = '';
-    o.textContent = '（暂无可用知识库）';
-    sel.appendChild(o);
-    return;
-  }
   const ph = document.createElement('option');
   ph.value = '';
-  ph.textContent = '请选择知识库';
+  ph.textContent = items.length ? '请选择知识库' : '（暂无可用知识库）';
   sel.appendChild(ph);
   items.forEach(it => {
     const o = document.createElement('option');
@@ -261,11 +287,21 @@ function addRow(data = {}) {
   const pathWrap = document.createElement('div');
   pathWrap.className = 'grow';
   pathWrap.style.flex = '1.35';
+  pathWrap.style.display = 'flex';
+  pathWrap.style.gap = '8px';
   const input = document.createElement('input');
   input.type = 'text';
-  input.placeholder = '例如 C:\\Users\\admin\\Desktop\\唐诗';
+  input.placeholder = '粘贴路径，或点右侧选择';
   input.value = data.watch_dir || '';
+  input.style.minWidth = '0';
+  const pick = document.createElement('button');
+  pick.type = 'button';
+  pick.className = 'ghost';
+  pick.textContent = '选择目录';
+  pick.style.whiteSpace = 'nowrap';
+  pick.onclick = () => openPicker(input);
   pathWrap.appendChild(input);
+  pathWrap.appendChild(pick);
 
   const selWrap = document.createElement('div');
   selWrap.className = 'grow';
@@ -426,6 +462,89 @@ $('pasteToken').onclick = async () => {
     setTokenHint('浏览器未授权读取剪贴板，请手动粘贴到输入框', true);
   }
 };
+
+const FOLDER_ICON = '<svg width="14" height="12" viewBox="0 0 14 12" fill="none"><path d="M1 2.6A1.6 1.6 0 0 1 2.6 1h3.1l1.2 1.5h4.5A1.6 1.6 0 0 1 13 4.1v5.3A1.6 1.6 0 0 1 11.4 11H2.6A1.6 1.6 0 0 1 1 9.4V2.6Z" stroke="currentColor" stroke-width="1"/></svg>';
+const UP_ICON = '<svg width="14" height="12" viewBox="0 0 14 12" fill="none"><path d="M7 10.5V2.2M7 2.2 3.2 6M7 2.2 10.8 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+let pickTarget = null;
+let curDir = '';
+
+function openPicker(input) {
+  pickTarget = input;
+  $('picker').classList.add('open');
+  loadDir(input.value.trim());
+}
+
+function closePicker() {
+  $('picker').classList.remove('open');
+  pickTarget = null;
+}
+
+function renderDrives(drives) {
+  const box = $('dirDrives');
+  box.innerHTML = '';
+  drives.forEach(d => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = d.name;
+    b.onclick = () => loadDir(d.path);
+    box.appendChild(b);
+  });
+}
+
+function renderDirs(dirs, parent) {
+  const box = $('dirList');
+  box.innerHTML = '';
+  const items = [];
+  if (parent) items.push({ name: '..', path: parent, up: true });
+  dirs.forEach(d => items.push(d));
+  if (!items.length) {
+    const e = document.createElement('div');
+    e.className = 'dir-empty';
+    e.textContent = '该目录下没有子文件夹';
+    box.appendChild(e);
+    return;
+  }
+  items.forEach(it => {
+    const row = document.createElement('div');
+    row.className = 'dir-item';
+    row.innerHTML = it.up ? UP_ICON : FOLDER_ICON;
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = it.name;
+    row.appendChild(nm);
+    row.onclick = () => loadDir(it.path);
+    box.appendChild(row);
+  });
+}
+
+async function loadDir(path) {
+  const url = '/api/dirs' + (path ? '?path=' + encodeURIComponent(path) : '');
+  try {
+    const r = await fetch(url);
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || '读取失败');
+    curDir = j.path || '';
+    $('dirPath').value = curDir;
+    renderDrives(j.drives || []);
+    renderDirs(j.dirs || [], j.parent || '');
+    $('dirTip').textContent = j.error ? j.error : (curDir || '请选择磁盘');
+  } catch (e) {
+    $('dirTip').textContent = e.message;
+  }
+}
+
+$('dirGo').onclick = () => loadDir($('dirPath').value.trim());
+$('dirPath').addEventListener('keydown', e => {
+  if (e.key === 'Enter') { e.preventDefault(); loadDir($('dirPath').value.trim()); }
+});
+$('dirCancel').onclick = closePicker;
+$('dirOk').onclick = () => {
+  if (pickTarget && curDir) pickTarget.value = curDir;
+  closePicker();
+};
+$('picker').addEventListener('click', e => { if (e.target === $('picker')) closePicker(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closePicker(); });
 
 $('token').addEventListener('change', loadKBs);
 init();
