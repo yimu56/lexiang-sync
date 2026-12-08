@@ -1,16 +1,17 @@
 # 乐享同步 lexiang-sync
 
-本地目录 → 腾讯乐享知识库的实时同步工具。监控指定目录，发现新文件或文件内容变化后，自动上传到乐享知识库对应位置；文件被修改时以新版本形式更新，不产生重复条目。
+本地目录 → 腾讯乐享知识库的实时同步工具。监控一个或多个本地目录，发现新文件或文件内容变化后，自动上传到各自映射的乐享知识库位置；文件被修改时以新版本形式更新，不产生重复条目。
 
 ## 功能特性
 
+- **多目录映射**：在 `jobs` 中配置任意多组"本地目录 → 知识库位置"映射，各目录独立监控、独立上传、独立记录
 - **实时监控**：按可配置间隔（默认 1 秒）轮询目录，文件写入稳定（连续两轮大小与修改时间无变化）后才上传，避免拿到半成品
 - **增量同步**：新文件上传为知识库新条目；已有文件被修改时，自动读取原条目 file_id 上传为新版本
-- **防重复**：`uploaded.json` 记录已上传文件的 entry_id、大小、修改时间，重启后不会重传
+- **防重复**：上传记录持久化，记录 entry_id、大小、修改时间，重启后不会重传
 - **内容校验（可选）**：开启 `md5_check` 后，上传前先比对文件内容 MD5，内容未变化的文件（如删除后原样重建）自动跳过，避免冗余版本
 - **安全过滤**：自动跳过 `~$`、`.tmp`、`.part` 等临时与半成品文件
 - **失败重试**：单文件最多重试 3 次，失败后等文件变化再触发，不影响其他文件
-- **启动自检**：运行前校验 token 与目标知识库可达性，配置错误立即报错退出
+- **启动自检**：运行前逐任务校验目标知识库可达性，配置错误立即报错退出
 
 ## 工作原理
 
@@ -29,36 +30,72 @@ file_commit_upload       提交会话，正式创建知识库条目
 仅依赖 Go 标准库，无 CGO，任何装有 Go 1.21+ 的环境可直接编译：
 
 ```bash
-CGO_ENABLED=0 go build -ldflags "-s -w" -o lexiang-sync.exe lexiang-sync.go
+CGO_ENABLED=0 go build -ldflags "-s -w" -o lexiang-sync.exe .
 ```
 
 ## 配置
 
-首次运行会在程序同目录生成 `config.json` 模板，填写后重新运行即可：
+首次运行会在程序同目录生成 `config.json` 模板，填写后重新运行即可。多目录映射示例：
 
 ```json
 {
   "mcp_url": "https://mcp.lexiang-app.com/mcp",
   "token": "（乐享 MCP 访问令牌，lxmcp_ 开头）",
-  "watch_dir": "（监控目录绝对路径，例如 D:\\docs）",
-  "parent_entry_id": "（目标知识库根节点 entry_id）",
   "poll_interval_sec": 1,
-  "sync_existing": false,
   "md5_check": false,
   "state_file": "uploaded.json",
-  "log_file": "sync.log"
+  "log_file": "sync.log",
+  "jobs": [
+    {
+      "name": "唐诗",
+      "watch_dir": "C:\\docs\\唐诗",
+      "parent_entry_id": "（唐诗知识库根节点 entry_id）",
+      "sync_existing": false
+    },
+    {
+      "name": "宋词",
+      "watch_dir": "C:\\docs\\宋词",
+      "parent_entry_id": "（宋词知识库根节点 entry_id）",
+      "sync_existing": false
+    }
+  ]
 }
 ```
 
 | 字段 | 说明 |
 |------|------|
 | `token` | 乐享 MCP 网关访问令牌，明文保存在本文件，注意不要提交到仓库或外传 |
-| `watch_dir` | 被监控的本地目录，仅处理该层文件，不含子目录 |
-| `parent_entry_id` | 目标知识库根节点 ID，即知识库 URL `https://lexiangla.com/spaces/{space_id}` 对应根节点，可从知识库一级目录接口获取 |
-| `poll_interval_sec` | 扫描间隔（秒），默认 1 |
-| `sync_existing` | `true` 表示启动时把目录中已有文件全部上传；`false` 表示只处理启动后新出现或有变化的文件 |
+| `jobs[].name` | 任务名，用于日志前缀与状态文件命名；缺省取目录名 |
+| `jobs[].watch_dir` | 被监控的本地目录，仅处理该层文件，不含子目录 |
+| `jobs[].parent_entry_id` | 该目录对应的知识库根节点 ID，可从知识库一级目录接口获取；不同目录可指向不同知识库，也可指向同一知识库的不同位置 |
+| `jobs[].sync_existing` | `true` 表示启动时把该目录已有文件全部上传；`false` 表示只处理启动后新出现或有变化的文件 |
+| `poll_interval_sec` | 扫描间隔（秒），默认 1，所有任务共用 |
 | `md5_check` | `true` 表示开启内容校验：触发上传前先比对 MD5，与上次上传记录一致则跳过（校验结果会随上传记录存档）。默认关闭 |
 | `state_file` / `log_file` | 上传记录与运行日志文件路径（相对程序目录） |
+
+**兼容旧版单目录格式**：只配一个目录时，也可不写 `jobs`，直接用顶层 `watch_dir` + `parent_entry_id` + `sync_existing` 字段，两种格式可随时互换。
+
+**状态文件拆分规则**：配置多个任务时，各任务的上传记录自动拆分为 `uploaded_<任务名>.json`；只有一个任务时沿用 `state_file` 原名。从单任务扩展为多任务时，把原有 `uploaded.json` 改名为对应任务的记录文件（如 `uploaded_唐诗.json`），即可保留历史记录、避免重复上传。
+
+## 配置生成器（可选）
+
+随仓库附带一个本地 Web 版配置生成器，省去手写 `config.json`：
+
+- **自动拉取云端知识库**：填入访问令牌后，自动加载全部团队下的全部知识库（含分页）
+- **左侧路径 / 右侧知识库**：每行一组映射，左侧输入本地目录，右侧下拉选择云端知识库
+- **B/S 架构**：本地起一个 HTTP 服务，浏览器操作，保存即写入 `config.json`（原文件自动备份为 `.bak`）
+
+```bash
+CGO_ENABLED=0 go build -ldflags "-s -w" -o lexiang-config-gen.exe ./configgen
+lexiang-config-gen.exe                 # 默认 http://127.0.0.1:8765，自动打开浏览器
+lexiang-config-gen.exe -config ..\lexiang-sync\config.json   # 指定读写的配置文件
+```
+
+| 参数 | 说明 |
+|------|------|
+| `-addr` | 监听地址，默认 `127.0.0.1:8765` |
+| `-config` | 读写的 config.json 路径，默认当前目录，用于预填与保存 |
+| `-no-open` | 启动后不自动打开浏览器 |
 
 ## 运行
 
@@ -67,11 +104,13 @@ lexiang-sync.exe
 lexiang-sync.exe -config D:\path\to\config.json
 ```
 
-运行后控制台与日志文件同步输出，示例：
+运行后控制台与日志文件同步输出，日志带任务名前缀，示例：
 
 ```
-2026-12-08 13:54:28  ✅ 报告.docx（新建，382104 字节）已上传 → https://lexiangla.com/pages/{entry_id}
-2026-12-08 13:55:02  ✅ 报告.docx（更新版本，390112 字节）已上传 → https://lexiangla.com/pages/{entry_id}
+2026-12-08 14:31:20  [唐诗] 监控已启动: C:\docs\唐诗 → 知识库根节点 {parent_entry_id}
+2026-12-08 14:31:20  [宋词] 监控已启动: C:\docs\宋词 → 知识库根节点 {parent_entry_id}
+2026-12-08 14:31:28  [唐诗] ✅ 报告.docx（新建，382104 字节）已上传 → https://lexiangla.com/pages/{entry_id}
+2026-12-08 14:31:35  [宋词] ⏭️ 笔记.txt 内容哈希一致（8824c761），跳过上传
 ```
 
 ## 注意事项
@@ -88,6 +127,9 @@ lexiang-sync/
 ├── lexiang-sync.go        源码（单文件）
 ├── go.mod                 Go module 定义
 ├── config.example.json    配置示例
+├── configgen/
+│   ├── main.go            配置生成器（本地 Web 服务）
+│   └── page.html          生成器页面
 ├── .gitignore
 ├── LICENSE                MIT
 └── README.md

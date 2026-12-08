@@ -1,13 +1,16 @@
 // lexiang-sync —— 乐享知识库目录同步工具
 //
-// 监控本地目录，发现新文件或文件内容变化后，自动上传到指定的乐享知识库
-// （通过乐享 MCP 网关，三步流程：申请凭证 → PUT 直传 COS → 提交会话）。
-// 文件更新时走版本管理，不产生重复条目。
+// 监控一个或多个本地目录，发现新文件或文件内容变化后，自动上传到各自
+// 对应的乐享知识库位置（通过乐享 MCP 网关，三步流程：申请凭证 → PUT 直传
+// COS → 提交会话）。文件更新时走版本管理，不产生重复条目。
+//
+// 目录与知识库的映射关系在 config.json 的 jobs 数组中配置，支持任意多组；
+// 旧版单目录扁平配置格式仍然兼容。
 //
 // 仅依赖 Go 标准库，CGO_ENABLED=0 可直接编译：
 //
 //	set CGO_ENABLED=0
-//	go build -ldflags "-s -w" -o lexiang-sync.exe lexiang-sync.go
+//	go build -ldflags "-s -w" -o lexiang-sync.exe .
 //
 // 运行前在同目录放置 config.json（首次运行会自动生成配置模板），然后：
 //
@@ -37,16 +40,28 @@ import (
 // 配置与状态
 // ---------------------------------------------------------------------------
 
+// Job 一组"本地目录 → 知识库位置"映射关系。
+type Job struct {
+	Name          string `json:"name"`            // 任务名（用于日志与状态文件命名，缺省取目录名）
+	WatchDir      string `json:"watch_dir"`       // 监控目录（绝对路径）
+	ParentEntryID string `json:"parent_entry_id"` // 目标知识库根节点 entry_id
+	SyncExisting  bool   `json:"sync_existing"`   // 启动时是否上传目录中已有文件
+}
+
 type Config struct {
-	MCPURL        string `json:"mcp_url"`           // 乐享 MCP 网关地址
-	Token         string `json:"token"`             // 访问令牌（lxmcp_ 开头）
-	WatchDir      string `json:"watch_dir"`         // 监控目录（绝对路径）
-	ParentEntryID string `json:"parent_entry_id"`   // 目标知识库根节点 entry_id
-	PollInterval  int    `json:"poll_interval_sec"` // 扫描间隔（秒）
-	SyncExisting  bool   `json:"sync_existing"`     // 启动时是否上传目录中已有文件
-	MD5Check      bool   `json:"md5_check"`         // 开启后触发上传前先比对内容哈希，一致则跳过
-	StateFile     string `json:"state_file"`        // 已上传记录文件
-	LogFile       string `json:"log_file"`          // 运行日志文件
+	MCPURL string `json:"mcp_url"` // 乐享 MCP 网关地址
+	Token  string `json:"token"`   // 访问令牌（lxmcp_ 开头）
+
+	// 旧版单目录扁平配置（仍兼容）；配置了 jobs 时以下三项被忽略
+	WatchDir      string `json:"watch_dir,omitempty"`
+	ParentEntryID string `json:"parent_entry_id,omitempty"`
+	SyncExisting  bool   `json:"sync_existing,omitempty"`
+
+	Jobs         []Job  `json:"jobs,omitempty"`    // 多目录映射关系
+	PollInterval int    `json:"poll_interval_sec"` // 扫描间隔（秒）
+	MD5Check     bool   `json:"md5_check"`         // 开启后触发上传前先比对内容哈希，一致则跳过
+	StateFile    string `json:"state_file"`        // 已上传记录文件（多任务时自动按任务名拆分）
+	LogFile      string `json:"log_file"`          // 运行日志文件
 }
 
 type FileRec struct {
@@ -65,14 +80,74 @@ func defaultConfig() Config {
 	return Config{
 		MCPURL:        "https://mcp.lexiang-app.com/mcp",
 		PollInterval:  1,
-		SyncExisting:  false,
 		MD5Check:      false,
 		StateFile:     "uploaded.json",
 		LogFile:       "sync.log",
+		Jobs:          []Job{{Name: "示例", WatchDir: "", ParentEntryID: ""}},
 		WatchDir:      "",
 		ParentEntryID: "",
 		Token:         "",
 	}
+}
+
+// resolvedJob 校验通过、可直接运行的任务。
+type resolvedJob struct {
+	Job
+	stateFile string
+}
+
+// resolveJobs 解析配置中的任务列表。兼容两种格式：
+//  1. jobs 数组（多目录映射）
+//  2. 旧版扁平字段 watch_dir + parent_entry_id（单目录）
+func resolveJobs(cfg *Config) ([]resolvedJob, error) {
+	if len(cfg.Jobs) > 0 {
+		out := make([]resolvedJob, 0, len(cfg.Jobs))
+		for i, j := range cfg.Jobs {
+			if j.WatchDir == "" || j.ParentEntryID == "" {
+				return nil, fmt.Errorf("jobs[%d]（%s）缺少 watch_dir 或 parent_entry_id", i, j.Name)
+			}
+			if j.Name == "" {
+				j.Name = filepath.Base(j.WatchDir)
+			}
+			stateFile := cfg.StateFile
+			if len(cfg.Jobs) > 1 {
+				// 多任务时按任务名拆分状态文件；单任务沿用原文件名，
+				// 保证从旧版扁平配置切换过来时不重复上传
+				stateFile = deriveStateFile(cfg.StateFile, j.Name)
+			}
+			out = append(out, resolvedJob{
+				Job:       j,
+				stateFile: stateFile,
+			})
+		}
+		return out, nil
+	}
+	// 旧版扁平格式：单目录
+	if cfg.WatchDir == "" || cfg.ParentEntryID == "" {
+		return nil, errors.New("缺少任务配置：请在 jobs 数组中配置目录映射，或使用旧版 watch_dir + parent_entry_id 字段")
+	}
+	name := filepath.Base(cfg.WatchDir)
+	return []resolvedJob{{
+		Job:       Job{Name: name, WatchDir: cfg.WatchDir, ParentEntryID: cfg.ParentEntryID, SyncExisting: cfg.SyncExisting},
+		stateFile: cfg.StateFile,
+	}}, nil
+}
+
+// deriveStateFile 多任务时按任务名拆分状态文件，避免互相覆盖：
+// uploaded.json -> uploaded_<任务名>.json
+func deriveStateFile(stateFile, name string) string {
+	base := strings.TrimSuffix(stateFile, ".json")
+	return base + "_" + sanitizeName(name) + ".json"
+}
+
+func sanitizeName(s string) string {
+	return strings.Map(func(r rune) rune {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r > 127
+		if ok {
+			return r
+		}
+		return '_'
+	}, s)
 }
 
 // fileMD5 计算文件内容的 MD5 哈希（十六进制小写）。
@@ -290,9 +365,9 @@ type uploader struct {
 
 // upload 完整三步：申请凭证 → PUT 直传 → 提交。
 // updateEntryID 非空表示更新已有文件条目（parent_entry_id 传条目自身 ID）。
-func (u *uploader) upload(localPath, name string, size int64, updateEntryID string) (string, error) {
+func (u *uploader) upload(parentEntryID, localPath, name string, size int64, updateEntryID string) (string, error) {
 	applyArgs := map[string]any{
-		"parent_entry_id": u.cfg.ParentEntryID,
+		"parent_entry_id": parentEntryID,
 		"name":            name,
 		"size":            size,
 		"mime_type":       mimeOf(name),
@@ -365,18 +440,19 @@ func (u *uploader) putFile(url, localPath, mime string, size int64) error {
 }
 
 // ---------------------------------------------------------------------------
-// 目录监控
+// 目录监控（每个任务一个 watcher 实例）
 // ---------------------------------------------------------------------------
 
 type scanRec struct {
-	size    int64
-	mtime   int64
-	stable  int
-	baseline bool // 首次观察到（未上传，仅作为基线）
+	size     int64
+	mtime    int64
+	stable   int
+	baseline bool // 启动时已存在（未上传，仅作为基线）
 }
 
 type watcher struct {
-	cfg           Config
+	conf          Config
+	job           resolvedJob
 	up            *uploader
 	state         *State
 	seen          map[string]*scanRec
@@ -398,7 +474,7 @@ func isExcluded(name string) bool {
 }
 
 func (w *watcher) scan() error {
-	entries, err := os.ReadDir(w.cfg.WatchDir)
+	entries, err := os.ReadDir(w.job.WatchDir)
 	if err != nil {
 		return err
 	}
@@ -438,7 +514,7 @@ func (w *watcher) scan() error {
 		needNew := !inState
 		needUpdate := inState && (prev.Size != size || prev.MtimeUnix != mtime)
 		// 启动基线文件：未开启全量同步时不处理，仅作为后续变化检测的参照
-		if rec.baseline && needNew && !w.cfg.SyncExisting {
+		if rec.baseline && needNew && !w.job.SyncExisting {
 			continue
 		}
 		if !needNew && !needUpdate {
@@ -448,7 +524,7 @@ func (w *watcher) scan() error {
 		select {
 		case w.tasks <- name:
 		default:
-			logf("任务队列已满，%s 将在下轮扫描重试", name)
+			logf("[%s] 任务队列已满，%s 将在下轮扫描重试", w.job.Name, name)
 			rec.stable = 0
 		}
 	}
@@ -457,10 +533,10 @@ func (w *watcher) scan() error {
 
 func (w *watcher) worker() {
 	for name := range w.tasks {
-		path := filepath.Join(w.cfg.WatchDir, name)
+		path := filepath.Join(w.job.WatchDir, name)
 		info, err := os.Stat(path)
 		if err != nil {
-			logf("跳过 %s: 本地文件已不存在", name)
+			logf("[%s] 跳过 %s: 本地文件已不存在", w.job.Name, name)
 			continue
 		}
 		size, mtime := info.Size(), info.ModTime().Unix()
@@ -468,17 +544,17 @@ func (w *watcher) worker() {
 
 		// MD5 校验：开启且已上传过、记录里有哈希时，内容一致则跳过上传，
 		// 同时把记录的 size/mtime 对齐到当前值，避免后续扫描反复触发
-		if w.cfg.MD5Check && inState && prev.MD5 != "" && prev.EntryID != "" {
+		if w.conf.MD5Check && inState && prev.MD5 != "" && prev.EntryID != "" {
 			if hash, err := fileMD5(path); err == nil && hash == prev.MD5 {
 				rec := w.state.Files[name]
 				rec.Size, rec.MtimeUnix = size, mtime
 				rec.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
 				w.state.Files[name] = rec
-				saveState(w.cfg.StateFile, w.state)
+				saveState(w.job.stateFile, w.state)
 				if r, ok2 := w.seen[name]; ok2 {
 					r.stable = 0
 				}
-				logf("⏭️ %s 内容哈希一致（%s），跳过上传", name, hash[:8])
+				logf("[%s] ⏭️ %s 内容哈希一致（%s），跳过上传", w.job.Name, name, hash[:8])
 				continue
 			}
 		}
@@ -500,15 +576,15 @@ func (w *watcher) worker() {
 					size, mtime = fi.Size(), fi.ModTime().Unix()
 				}
 			}
-			entryID, err = w.up.upload(path, name, size, updateID)
+			entryID, err = w.up.upload(w.job.ParentEntryID, path, name, size, updateID)
 			if err == nil {
 				ok = true
 			} else {
-				logf("%s 上传第 %d 次尝试失败: %v", name, attempt, err)
+				logf("[%s] %s 上传第 %d 次尝试失败: %v", w.job.Name, name, attempt, err)
 			}
 		}
 		if !ok {
-			logf("放弃 %s: 连续 3 次失败，等待文件变化后重试", name)
+			logf("[%s] 放弃 %s: 连续 3 次失败，等待文件变化后重试", w.job.Name, name)
 			// 重置观察状态，让下轮扫描重新判定
 			if rec, ok2 := w.seen[name]; ok2 {
 				rec.stable = 0
@@ -518,11 +594,11 @@ func (w *watcher) worker() {
 		}
 		// md5_check 开启时记录上传时的内容哈希，供后续比对
 		contentHash := ""
-		if w.cfg.MD5Check {
+		if w.conf.MD5Check {
 			if h, err := fileMD5(path); err == nil {
 				contentHash = h
 			} else {
-				logf("%s 计算内容哈希失败（本次不记录）: %v", name, err)
+				logf("[%s] %s 计算内容哈希失败（本次不记录）: %v", w.job.Name, name, err)
 			}
 		}
 		w.state.Files[name] = FileRec{
@@ -536,12 +612,12 @@ func (w *watcher) worker() {
 		if rec, ok2 := w.seen[name]; ok2 {
 			rec.stable = 0
 		}
-		saveState(w.cfg.StateFile, w.state)
+		saveState(w.job.stateFile, w.state)
 		if entryID != "" {
-			logf("✅ %s（%s，%d 字节）已上传 → %s", name, mode, size,
+			logf("[%s] ✅ %s（%s，%d 字节）已上传 → %s", w.job.Name, name, mode, size,
 				"https://lexiangla.com/pages/"+entryID)
 		} else {
-			logf("✅ %s（%s，%d 字节）已上传", name, mode, size)
+			logf("[%s] ✅ %s（%s，%d 字节）已上传", w.job.Name, name, mode, size)
 		}
 	}
 }
@@ -606,16 +682,24 @@ func main() {
 			fmt.Fprintf(os.Stderr, "配置文件解析失败: %v\n", err)
 			os.Exit(1)
 		}
+		// 配置里未写 jobs 字段时清掉模板残留的默认任务，
+		// 保证旧版扁平配置（watch_dir + parent_entry_id）继续生效
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(buf, &raw); err == nil {
+			if _, ok := raw["jobs"]; !ok {
+				cfg.Jobs = nil
+			}
+		}
 	} else {
-		// 没有配置文件时写出一份默认配置，便于修改
+		// 没有配置文件时写出一份模板，便于修改
 		buf, _ := json.MarshalIndent(cfg, "", "  ")
 		os.WriteFile(*cfgPath, append(buf, '\n'), 0644)
-		fmt.Printf("已生成配置模板 %s，填写 token、watch_dir、parent_entry_id 后重新运行\n", *cfgPath)
+		fmt.Printf("已生成配置模板 %s，填写 token 与 jobs 中的目录映射后重新运行\n", *cfgPath)
 		os.Exit(0)
 	}
 
-	if cfg.Token == "" || cfg.WatchDir == "" || cfg.ParentEntryID == "" {
-		fmt.Fprintln(os.Stderr, "配置不完整：token、watch_dir、parent_entry_id 均为必填")
+	if cfg.Token == "" {
+		fmt.Fprintln(os.Stderr, "配置不完整：token 为必填项")
 		os.Exit(1)
 	}
 	if cfg.StateFile == "" {
@@ -624,10 +708,18 @@ func main() {
 	if cfg.LogFile == "" {
 		cfg.LogFile = "sync.log"
 	}
-	if _, err := os.Stat(cfg.WatchDir); err != nil {
-		if err := os.MkdirAll(cfg.WatchDir, 0755); err != nil {
-			fmt.Fprintf(os.Stderr, "监控目录不可用且创建失败: %v\n", err)
-			os.Exit(1)
+
+	jobs, err := resolveJobs(&cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "任务配置错误: %v\n", err)
+		os.Exit(1)
+	}
+	for _, jb := range jobs {
+		if _, err := os.Stat(jb.WatchDir); err != nil {
+			if err := os.MkdirAll(jb.WatchDir, 0755); err != nil {
+				fmt.Fprintf(os.Stderr, "[%s] 监控目录不可用且创建失败: %v\n", jb.Name, err)
+				os.Exit(1)
+			}
 		}
 	}
 
@@ -637,26 +729,29 @@ func main() {
 		defer lf.Close()
 	}
 
-	state := loadState(cfg.StateFile)
 	mc := &mcpClient{cfg: cfg, http: &http.Client{Timeout: 60 * time.Second}}
 	up := &uploader{cfg: cfg, mc: mc}
-	w := &watcher{
-		cfg:   cfg,
-		up:    up,
-		state: state,
-		seen:  map[string]*scanRec{},
-		tasks: make(chan string, 1000),
-	}
 
-	// 启动自检：验证 token 与目标知识库可访问
-	if _, err := mc.call("entry_list_children", map[string]any{"parent_id": cfg.ParentEntryID}); err != nil {
-		logf("启动自检失败（token 或 parent_entry_id 可能无效）: %v", err)
-		os.Exit(1)
+	watches := make([]*watcher, 0, len(jobs))
+	for _, jb := range jobs {
+		// 每个任务独立自检：验证该知识库位置可访问
+		if _, err := mc.call("entry_list_children", map[string]any{"parent_id": jb.ParentEntryID}); err != nil {
+			logf("[%s] 启动自检失败（parent_entry_id 可能无效或无权限）: %v", jb.Name, err)
+			os.Exit(1)
+		}
+		w := &watcher{
+			conf:  cfg,
+			job:   jb,
+			up:    up,
+			state: loadState(jb.stateFile),
+			seen:  map[string]*scanRec{},
+			tasks: make(chan string, 1000),
+		}
+		watches = append(watches, w)
+		go w.worker()
+		logf("[%s] 监控已启动: %s → 知识库根节点 %s", jb.Name, jb.WatchDir, jb.ParentEntryID)
+		logf("[%s] 同步已有文件: %v；上传记录: %s", jb.Name, jb.SyncExisting, jb.stateFile)
 	}
-
-	go w.worker()
-	logf("监控已启动: %s → 乐享知识库（根节点 %s）", cfg.WatchDir, cfg.ParentEntryID)
-	logf("同步已有文件: %v；扫描间隔: %ds；上传记录: %s", cfg.SyncExisting, cfg.PollInterval, cfg.StateFile)
 
 	interval := time.Duration(cfg.PollInterval) * time.Second
 	if interval <= 0 {
@@ -666,23 +761,27 @@ func main() {
 	defer ticker.Stop()
 
 	// 启动时先做一轮基线扫描，并标记 firstScanDone
-	if err := w.scan(); err != nil {
-		logf("扫描失败: %v", err)
-	}
-	w.firstScanDone = true
-	// 基线文件：如果开启了全量同步，视为待上传任务
-	if cfg.SyncExisting {
-		for name, rec := range w.seen {
-			if _, inState := state.Files[name]; !inState {
-				rec.stable = -1000
-				w.tasks <- name
+	for _, w := range watches {
+		if err := w.scan(); err != nil {
+			logf("[%s] 扫描失败: %v", w.job.Name, err)
+		}
+		w.firstScanDone = true
+		// 基线文件：如果该任务开启了全量同步，视为待上传任务
+		if w.job.SyncExisting {
+			for name, rec := range w.seen {
+				if _, inState := w.state.Files[name]; !inState {
+					rec.stable = -1000
+					w.tasks <- name
+				}
 			}
 		}
 	}
 
 	for range ticker.C {
-		if err := w.scan(); err != nil {
-			logf("扫描失败: %v", err)
+		for _, w := range watches {
+			if err := w.scan(); err != nil {
+				logf("[%s] 扫描失败: %v", w.job.Name, err)
+			}
 		}
 	}
 }

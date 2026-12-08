@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>乐享同步 · 配置生成器</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --text: #1f2328;
+    --sub: #6b7280;
+    --border: #e5e7eb;
+    --field: #ffffff;
+    --accent: #2563eb;
+    --accent-text: #ffffff;
+    --ok-bg: #ecfdf3;
+    --ok-text: #067647;
+    --err-bg: #fef3f2;
+    --err-text: #b42318;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --card: #171a21;
+      --text: #e6e8eb;
+      --sub: #9aa3af;
+      --border: #2a2f3a;
+      --field: #10131a;
+      --accent: #3b82f6;
+      --ok-bg: #10281c;
+      --ok-text: #6ee7a8;
+      --err-bg: #2a1516;
+      --err-text: #fca5a5;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 40px 24px 64px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+  }
+  .wrap { max-width: 1040px; margin: 0 auto; }
+  h1 { font-size: 20px; font-weight: 600; margin: 0 0 6px; letter-spacing: .2px; }
+  .lead { color: var(--sub); margin: 0 0 28px; font-size: 13px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 24px 26px;
+    margin-bottom: 20px;
+  }
+  .card h2 {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 0 0 18px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .tag {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--sub);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 1px 8px;
+  }
+  .row { display: flex; gap: 14px; align-items: center; }
+  .row + .row { margin-top: 14px; }
+  .grow { flex: 1; min-width: 0; }
+  label.field { display: block; }
+  label.field > span {
+    display: block;
+    font-size: 12px;
+    color: var(--sub);
+    margin-bottom: 7px;
+  }
+  input[type=text], input[type=password], input[type=number], select {
+    width: 100%;
+    padding: 9px 12px;
+    font-size: 13px;
+    color: var(--text);
+    background: var(--field);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    outline: none;
+    font-family: inherit;
+  }
+  input:focus, select:focus { border-color: var(--accent); }
+  input[type=number] { max-width: 110px; }
+  select { cursor: pointer; }
+  button {
+    font-family: inherit;
+    font-size: 13px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    background: var(--card);
+    color: var(--text);
+    padding: 8px 16px;
+    cursor: pointer;
+    transition: .15s;
+  }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-text);
+    padding: 10px 26px;
+    font-weight: 500;
+  }
+  button.primary:hover { opacity: .9; color: var(--accent-text); }
+  button.ghost { padding: 8px 12px; }
+  button.danger { color: var(--err-text); }
+  button.danger:hover { border-color: var(--err-text); color: var(--err-text); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .hint { color: var(--sub); font-size: 12px; margin-top: 10px; }
+  .status { font-size: 13px; padding: 10px 14px; border-radius: 9px; margin-top: 16px; display: none; }
+  .status.ok { display: block; background: var(--ok-bg); color: var(--ok-text); }
+  .status.err { display: block; background: var(--err-bg); color: var(--err-text); }
+  .check { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; }
+  .check input { width: 15px; height: 15px; accent-color: var(--accent); }
+  .opts { display: flex; flex-wrap: wrap; gap: 34px; align-items: flex-end; }
+  pre {
+    margin: 16px 0 0;
+    padding: 16px 18px;
+    background: var(--field);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.7;
+    overflow-x: auto;
+    white-space: pre;
+    display: none;
+  }
+  .head-grid { display: flex; gap: 14px; margin-bottom: 9px; }
+  .head-grid span { font-size: 12px; color: var(--sub); }
+  .footer { display: flex; align-items: center; gap: 16px; }
+  .path { color: var(--sub); font-size: 12px; font-family: var(--mono); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>乐享同步 · 配置生成器</h1>
+  <p class="lead">左侧填写本地目录，右侧选择云端知识库，保存后写入 lexiang-sync 的配置文件。</p>
+
+  <div class="card">
+    <h2>访问令牌 <span class="tag">用于拉取云端知识库</span></h2>
+    <div class="row">
+      <div class="grow">
+        <label class="field">
+          <span>Token</span>
+          <input id="token" type="password" placeholder="lxmcp_...">
+        </label>
+      </div>
+      <button class="ghost" id="toggleToken" type="button">显示</button>
+      <button class="ghost" id="refreshKb" type="button">刷新知识库</button>
+    </div>
+    <div class="hint">留空时不会自动拉取；填写后自动加载全部团队下的知识库。</div>
+    <div class="status" id="kbStatus"></div>
+  </div>
+
+  <div class="card">
+    <h2>目录映射 <span class="tag">本地目录 → 云端知识库</span></h2>
+    <div class="head-grid">
+      <span style="flex:1.35">本地目录</span>
+      <span style="flex:1">云端知识库</span>
+      <span style="width:56px"></span>
+    </div>
+    <div id="rows"></div>
+    <div class="row" style="margin-top:18px">
+      <button id="addRow" type="button">+ 添加一行映射</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>同步选项</h2>
+    <div class="opts">
+      <label class="field">
+        <span>扫描间隔（秒）</span>
+        <input id="poll" type="number" min="1" value="1">
+      </label>
+      <label class="check"><input id="md5" type="checkbox"> 开启 MD5 内容校验</label>
+      <label class="check"><input id="syncExisting" type="checkbox"> 启动时上传目录中已有文件</label>
+    </div>
+    <div class="hint">MD5 校验：内容未变化的文件（删除后原样重建）自动跳过。全量上传：勾选后启动时会先传一遍存量文件，之后照常增量。</div>
+  </div>
+
+  <div class="card">
+    <div class="footer">
+      <button class="primary" id="save" type="button">保存配置</button>
+      <span class="path" id="cfgPath"></span>
+    </div>
+    <div class="status" id="saveStatus"></div>
+    <pre id="preview"></pre>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let kbItems = [];
+
+function setStatus(el, kind, msg) {
+  el.className = 'status ' + kind;
+  el.textContent = msg;
+}
+
+function fillSelect(sel, items, selectedId) {
+  sel.innerHTML = '';
+  if (!items.length) {
+    const o = document.createElement('option');
+    o.value = '';
+    o.textContent = '（暂无可用知识库）';
+    sel.appendChild(o);
+    return;
+  }
+  const ph = document.createElement('option');
+  ph.value = '';
+  ph.textContent = '请选择知识库';
+  sel.appendChild(ph);
+  items.forEach(it => {
+    const o = document.createElement('option');
+    o.value = it.root_entry_id;
+    o.textContent = it.team + ' / ' + it.space;
+    o.dataset.name = it.space;
+    sel.appendChild(o);
+  });
+  if (selectedId) {
+    const exists = items.some(it => it.root_entry_id === selectedId);
+    if (exists) {
+      sel.value = selectedId;
+    } else {
+      const o = document.createElement('option');
+      o.value = selectedId;
+      o.textContent = '当前配置的库（ID: ' + selectedId.slice(0, 8) + '…）';
+      sel.appendChild(o);
+      sel.value = selectedId;
+    }
+  }
+}
+
+function addRow(data = {}) {
+  const wrap = document.createElement('div');
+  wrap.className = 'row';
+
+  const pathWrap = document.createElement('div');
+  pathWrap.className = 'grow';
+  pathWrap.style.flex = '1.35';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = '例如 C:\\Users\\admin\\Desktop\\唐诗';
+  input.value = data.watch_dir || '';
+  pathWrap.appendChild(input);
+
+  const selWrap = document.createElement('div');
+  selWrap.className = 'grow';
+  const sel = document.createElement('select');
+  fillSelect(sel, kbItems, data.parent_entry_id || '');
+  selWrap.appendChild(sel);
+
+  const del = document.createElement('button');
+  del.type = 'button';
+  del.className = 'danger ghost';
+  del.textContent = '删除';
+  del.style.width = '56px';
+  del.onclick = () => {
+    if ($('rows').children.length === 1) {
+      input.value = '';
+      sel.value = '';
+      return;
+    }
+    wrap.remove();
+  };
+
+  wrap.appendChild(pathWrap);
+  wrap.appendChild(selWrap);
+  wrap.appendChild(del);
+  $('rows').appendChild(wrap);
+}
+
+async function loadKBs() {
+  const token = $('token').value.trim();
+  if (!token) {
+    setStatus($('kbStatus'), 'err', '请先填写访问令牌');
+    return;
+  }
+  setStatus($('kbStatus'), 'ok', '正在拉取知识库…');
+  try {
+    const r = await fetch('/api/kbs', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || '拉取失败');
+    kbItems = j.items || [];
+    const groups = new Set(kbItems.map(i => i.team));
+    setStatus($('kbStatus'), 'ok', '已加载 ' + kbItems.length + ' 个知识库，来自 ' + groups.size + ' 个团队');
+    // 重填所有已存在的下拉框，保留已选值
+    Array.from($('rows').children).forEach(row => {
+      const sel = row.querySelector('select');
+      fillSelect(sel, kbItems, sel.value);
+    });
+  } catch (e) {
+    setStatus($('kbStatus'), 'err', e.message);
+  }
+}
+
+async function save() {
+  const rows = Array.from($('rows').children).map(row => {
+    const input = row.querySelector('input[type=text]');
+    const sel = row.querySelector('select');
+    const opt = sel.options[sel.selectedIndex];
+    return {
+      watch_dir: input.value.trim(),
+      parent_entry_id: sel.value,
+      name: (opt && opt.dataset && opt.dataset.name) ? opt.dataset.name : ''
+    };
+  }).filter(r => r.watch_dir || r.parent_entry_id);
+
+  if (!rows.length) {
+    setStatus($('saveStatus'), 'err', '至少填写一组目录映射');
+    return;
+  }
+  $('save').disabled = true;
+  try {
+    const r = await fetch('/api/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        token: $('token').value.trim(),
+        poll_interval: parseInt($('poll').value, 10) || 1,
+        md5_check: $('md5').checked,
+        sync_existing: $('syncExisting').checked,
+        jobs: rows
+      })
+    });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || '保存失败');
+    setStatus($('saveStatus'), 'ok', '已写入 ' + j.path + '（' + j.count + ' 组映射，原配置已备份为 .bak）');
+    $('preview').textContent = j.content;
+    $('preview').style.display = 'block';
+  } catch (e) {
+    setStatus($('saveStatus'), 'err', e.message);
+  } finally {
+    $('save').disabled = false;
+  }
+}
+
+async function init() {
+  try {
+    const r = await fetch('/api/existing');
+    const j = await r.json();
+    $('token').value = j.token || '';
+    $('poll').value = j.poll_interval || 1;
+    $('md5').checked = !!j.md5_check;
+    $('syncExisting').checked = !!j.sync_existing;
+    $('cfgPath').textContent = j.config_path || '';
+    (j.jobs && j.jobs.length ? j.jobs : [{}]).forEach(addRow);
+    if ($('token').value) {
+      await loadKBs();
+    }
+  } catch (e) {
+    addRow({});
+    setStatus($('kbStatus'), 'err', '读取现有配置失败：' + e.message);
+  }
+}
+
+$('addRow').onclick = () => addRow({});
+$('refreshKb').onclick = loadKBs;
+$('save').onclick = save;
+$('toggleToken').onclick = () => {
+  const t = $('token');
+  const show = t.type === 'password';
+  t.type = show ? 'text' : 'password';
+  $('toggleToken').textContent = show ? '隐藏' : '显示';
+};
+$('token').addEventListener('change', loadKBs);
+init();
+</script>
+</body>
+</html>

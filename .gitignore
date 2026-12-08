@@ -4,7 +4,7 @@ lexiang-sync.exe
 
 # 含敏感凭证与运行时数据的本地文件
 config.json
-uploaded.json
+uploaded*.json
 sync.log
 
 # Go

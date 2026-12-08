@@ -1,11 +1,22 @@
 {
   "mcp_url": "https://mcp.lexiang-app.com/mcp",
   "token": "",
-  "watch_dir": "",
-  "parent_entry_id": "",
   "poll_interval_sec": 1,
-  "sync_existing": false,
   "md5_check": false,
   "state_file": "uploaded.json",
-  "log_file": "sync.log"
+  "log_file": "sync.log",
+  "jobs": [
+    {
+      "name": "唐诗",
+      "watch_dir": "C:\\docs\\唐诗",
+      "parent_entry_id": "",
+      "sync_existing": false
+    },
+    {
+      "name": "宋词",
+      "watch_dir": "C:\\docs\\宋词",
+      "parent_entry_id": "",
+      "sync_existing": false
+    }
+  ]
 }
