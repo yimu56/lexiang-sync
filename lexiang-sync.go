@@ -20,6 +20,7 @@ package main
 
 import (
 	"container/heap"
+	"context"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -28,6 +29,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -175,8 +177,38 @@ func fileMD5(path string) (string, error) {
 
 type mcpClient struct {
 	cfg  Config
-	http *http.Client
+	http *http.Client // MCP 业务调用：请求体很小，保留总超时防止线程卡死
+	put  *http.Client // 预签名直传：不设总超时，改由停滞检测兜底
 	seq  atomic.Int64
+}
+
+// newHTTPTransport 共享连接池。同一 host 的空闲连接上限不能停留在默认的 2，
+// 否则多线程传小文件时反复握手，吞吐上不去。
+func newHTTPTransport(threads int) *http.Transport {
+	if threads < 1 {
+		threads = 1
+	}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          threads * 4,
+		MaxIdleConnsPerHost:   threads,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   30 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		// 只约束"请求体发送完之后等待响应头"的时间，不限制发送请求体本身
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+}
+
+// newClients 构造 MCP 调用与直传两个客户端，共用同一个连接池。
+func newClients(threads int) (mcp, put *http.Client) {
+	tr := newHTTPTransport(threads)
+	mcp = &http.Client{Transport: tr, Timeout: 60 * time.Second}
+	// 直传不设总超时：上传耗时与文件体积成正比，任何固定总超时都会误杀大文件
+	put = &http.Client{Transport: tr}
+	return mcp, put
 }
 
 // call 通过 tools/call 调用乐享业务工具。业务工具统一经 call_tool 委托。
@@ -315,6 +347,43 @@ func truncate(s string, n int) string {
 	return s
 }
 
+// collectCloudEntries 从 entry_list_children 的返回结构中提取「文件名 → entry_id」。
+// 网关不同版本的字段命名略有差异，这里对常见命名做宽容匹配；同名条目保留第一个。
+func collectCloudEntries(data map[string]any) map[string]string {
+	out := map[string]string{}
+	var visit func(any)
+	visit = func(v any) {
+		switch t := v.(type) {
+		case map[string]any:
+			name := firstString(t, "name", "title", "entry_name")
+			id := firstString(t, "entry_id", "entryId", "id")
+			if name != "" && id != "" {
+				if _, ok := out[name]; !ok {
+					out[name] = id
+				}
+			}
+			for _, vv := range t {
+				visit(vv)
+			}
+		case []any:
+			for _, item := range t {
+				visit(item)
+			}
+		}
+	}
+	visit(any(data))
+	return out
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
 // ---------------------------------------------------------------------------
 // MIME 识别
 // ---------------------------------------------------------------------------
@@ -368,13 +437,20 @@ type uploader struct {
 	mc  *mcpClient
 }
 
+// fileSnap 上传开始前的本地文件快照，用于上传后复核文件是否被改写。
+type fileSnap struct {
+	size  int64
+	mtime int64
+}
+
 // upload 完整三步：申请凭证 → PUT 直传 → 提交。
 // updateEntryID 非空表示更新已有文件条目（parent_entry_id 传条目自身 ID）。
-func (u *uploader) upload(parentEntryID, localPath, name string, size int64, updateEntryID string) (string, error) {
+// 返回云端条目 ID 与本次上传内容的 MD5（直传时顺带算出，供状态记录复用）。
+func (u *uploader) upload(parentEntryID, localPath, name string, snap fileSnap, updateEntryID string) (string, string, error) {
 	applyArgs := map[string]any{
 		"parent_entry_id": parentEntryID,
 		"name":            name,
-		"size":            size,
+		"size":            snap.size,
 		"mime_type":       mimeOf(name),
 		"upload_type":     "PRE_SIGNED_URL",
 	}
@@ -383,11 +459,11 @@ func (u *uploader) upload(parentEntryID, localPath, name string, size int64, upd
 		// 更新场景：先取条目详情，target_id 即 file_id；parent_entry_id 填条目自身
 		desc, err := u.mc.call("entry_describe_entry", map[string]any{"entry_id": updateEntryID})
 		if err != nil {
-			return "", fmt.Errorf("读取条目详情失败: %w", err)
+			return "", "", fmt.Errorf("读取条目详情失败: %w", err)
 		}
 		fileID = dig(desc, "target_id")
 		if fileID == "" {
-			return "", errors.New("条目详情中未找到 target_id（file_id），无法更新")
+			return "", "", errors.New("条目详情中未找到 target_id（file_id），无法更新")
 		}
 		applyArgs["parent_entry_id"] = updateEntryID
 		applyArgs["file_id"] = fileID
@@ -395,53 +471,145 @@ func (u *uploader) upload(parentEntryID, localPath, name string, size int64, upd
 
 	sess, err := u.mc.call("file_apply_upload", applyArgs)
 	if err != nil {
-		return "", fmt.Errorf("申请上传凭证失败: %w", err)
+		return "", "", fmt.Errorf("申请上传凭证失败: %w", err)
 	}
 	sessionID := dig(sess, "session_id")
 	uploadURL := dig(sess, "upload_url")
 	if sessionID == "" || uploadURL == "" {
-		return "", errors.New("上传凭证响应缺少 session_id 或 upload_url")
+		return "", "", errors.New("上传凭证响应缺少 session_id 或 upload_url")
 	}
 
-	if err := u.putFile(uploadURL, localPath, mimeOf(name), size); err != nil {
-		return "", fmt.Errorf("直传存储失败: %w", err)
+	sent, contentHash, err := u.putFile(uploadURL, localPath, mimeOf(name), snap.size)
+	if err != nil {
+		return "", "", fmt.Errorf("直传存储失败: %w", err)
+	}
+	// 声明长度与实际发出的字节数不符：请求体被截断，不能当作成功
+	if sent != snap.size {
+		return "", "", fmt.Errorf("直传内容不完整：声明 %d 字节，实际发送 %d 字节", snap.size, sent)
+	}
+	// 上传期间本地文件被改写时，云端内容与 (size, mtime) 已不对应；
+	// 若此时落状态，之后就不会重传，因此整单作废交给调用方重试
+	if err := verifyUnchanged(localPath, snap); err != nil {
+		return "", "", err
 	}
 
 	committed, err := u.mc.call("file_commit_upload", map[string]any{"session_id": sessionID})
 	if err != nil {
-		return "", fmt.Errorf("提交上传会话失败: %w", err)
+		return "", "", fmt.Errorf("提交上传会话失败: %w", err)
 	}
 	entryID := dig(committed, "entry_id")
 	if entryID == "" {
 		entryID = dig(committed, "id")
 	}
-	return entryID, nil
+	return entryID, contentHash, nil
 }
 
-func (u *uploader) putFile(url, localPath, mime string, size int64) error {
+// verifyUnchanged 上传后复核本地文件，避免把"上传中被改写"的内容记为已同步。
+func verifyUnchanged(path string, snap fileSnap) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("上传后无法复核本地文件: %w", err)
+	}
+	if fi.Size() != snap.size || fi.ModTime().Unix() != snap.mtime {
+		return fmt.Errorf("文件在上传过程中被修改（%d→%d 字节），本次结果不计入已同步", snap.size, fi.Size())
+	}
+	return nil
+}
+
+// 直传无进展的容忍时间与检测周期：有进展就一直传，
+// 只有整段时间一个字节都没发出去才中止，避免大文件被固定总超时误杀。
+// 声明为变量便于测试中缩短，正式运行时保持默认值。
+var (
+	uploadStallTimeout     = 120 * time.Second
+	uploadStallCheckPeriod = 5 * time.Second
+)
+
+// progressReader 记录已读出的字节数，供停滞检测判断是否仍在推进。
+type progressReader struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (p *progressReader) Read(b []byte) (int, error) {
+	n, err := p.r.Read(b)
+	p.n.Add(int64(n))
+	return n, err
+}
+
+// putFile 直传到预签名 URL，返回实际发送字节数与内容 MD5。
+// 不设总超时，无进展超过 uploadStallTimeout 才中止。
+func (u *uploader) putFile(url, localPath, mime string, expect int64) (int64, string, error) {
 	f, err := os.Open(localPath)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	defer f.Close()
-	req, err := http.NewRequest(http.MethodPut, url, f)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pr := &progressReader{r: f}
+	sum := md5.New()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, io.TeeReader(pr, sum))
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	// 预签名 URL 通常将 content-length 列入签名头，必须显式带上真实长度
-	req.ContentLength = size
+	req.ContentLength = expect
 	req.Header.Set("Content-Type", mime)
-	resp, err := u.mc.http.Do(req)
+
+	// 停滞看门狗：周期性检查已发送字节数，长时间没有推进就中止请求
+	done := make(chan struct{})
+	watchdogDone := make(chan struct{})
+	go func() {
+		defer close(watchdogDone)
+		t := time.NewTicker(uploadStallCheckPeriod)
+		defer t.Stop()
+		last, lastAt := int64(0), time.Now()
+		for {
+			select {
+			case <-done:
+				return
+			case now := <-t.C:
+				cur := pr.n.Load()
+				if cur != last {
+					last, lastAt = cur, now
+					continue
+				}
+				if now.Sub(lastAt) >= uploadStallTimeout {
+					logf("直传停滞 %s 无进展（已发送 %d/%d 字节），中止本次上传",
+						uploadStallTimeout, cur, expect)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	resp, err := u.mc.put.Do(req)
+	close(done)
+	<-watchdogDone
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return pr.n.Load(), "", fmt.Errorf("直传停滞超过 %s，本次上传中止: %w", uploadStallTimeout, err)
+		}
+		return pr.n.Load(), "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("存储端返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
+		return pr.n.Load(), "", fmt.Errorf("存储端返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
 	}
 	io.Copy(io.Discard, resp.Body)
-	return nil
+
+	hash := hex.EncodeToString(sum.Sum(nil))
+	// 存储端 ETag 为 32 位十六进制时即内容 MD5，可顺带做一次服务端校验
+	if etag := strings.Trim(resp.Header.Get("ETag"), `"`); len(etag) == 32 && !strings.Contains(etag, "-") {
+		if !strings.EqualFold(etag, hash) {
+			return pr.n.Load(), hash, fmt.Errorf("服务端校验失败：ETag %s 与本地内容 MD5 %s 不一致", etag, hash)
+		}
+	}
+	return pr.n.Load(), hash, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -517,14 +685,18 @@ type scanRec struct {
 }
 
 type watcher struct {
-	conf          Config
-	job           resolvedJob
-	up            *uploader
-	mu            sync.Mutex // 保护 state、seen（扫描线程与上传线程共用）
-	state         *State
-	seen          map[string]*scanRec
-	q             *taskQueue
-	firstScanDone bool
+	conf  Config
+	job   resolvedJob
+	up    *uploader
+	mu    sync.Mutex // 保护 state、seen、cloud（扫描线程与上传线程共用）
+	state *State
+	seen  map[string]*scanRec
+	cloud map[string]string // 云端已有条目：文件名 → entry_id，用于崩溃后按同名条目对账
+	q     *taskQueue
+
+	// 以下两个字段只由主循环读写
+	firstScanDone bool // 只有首轮扫描成功才置位
+	scanFails     int  // 首轮扫描连续失败次数
 }
 
 var excludeExts = map[string]bool{
@@ -603,6 +775,39 @@ func (w *watcher) worker() {
 	}
 }
 
+// initialScan 首轮扫描：只有扫描成功才置 firstScanDone。
+// 网络盘未挂载等场景下扫描会失败，此时保持"未基线"状态并继续尝试，
+// 否则盘恢复后所有存量文件都会被当成运行期新增，即使 sync_existing=false 也会全量上传。
+func (w *watcher) initialScan() bool {
+	if err := w.scan(); err != nil {
+		w.scanFails++
+		// 首次失败立刻记录，之后每 30 次（约 30 秒）提醒一次，避免刷屏
+		if w.scanFails == 1 || w.scanFails%30 == 0 {
+			logf("[%s] 首轮扫描失败（连续第 %d 次），稍后重试；基线完成前不会上传任何文件: %v",
+				w.job.Name, w.scanFails, err)
+		}
+		return false
+	}
+	if w.scanFails > 0 {
+		logf("[%s] 首轮扫描恢复（此前连续失败 %d 次）", w.job.Name, w.scanFails)
+	}
+	w.scanFails = 0
+	w.firstScanDone = true
+	logf("[%s] 首轮扫描完成，基线文件 %d 个", w.job.Name, len(w.seen))
+	// 基线文件：该任务开启了全量同步时视为待上传任务
+	if w.job.SyncExisting {
+		w.mu.Lock()
+		for name, rec := range w.seen {
+			if _, inState := w.state.Files[name]; !inState {
+				rec.stable = -1000
+				w.q.push(name, rec.size)
+			}
+		}
+		w.mu.Unlock()
+	}
+	return true
+}
+
 // handle 处理单个文件：校验 → 必要时跳过 → 三步上传 → 落状态。
 func (w *watcher) handle(name string) {
 	path := filepath.Join(w.job.WatchDir, name)
@@ -620,9 +825,11 @@ func (w *watcher) handle(name string) {
 		return
 	}
 	size, mtime := info.Size(), info.ModTime().Unix()
+	snap := fileSnap{size: size, mtime: mtime}
 
 	w.mu.Lock()
 	prev, inState := w.state.Files[name]
+	cloudID := w.cloud[name]
 	w.mu.Unlock()
 
 	// MD5 校验：开启且已上传过、记录里有哈希时，内容一致则跳过上传，
@@ -650,18 +857,24 @@ func (w *watcher) handle(name string) {
 		mode = "更新版本"
 		updateID = prev.EntryID
 	}
+	if !inState && cloudID != "" {
+		// 状态文件未落盘（崩溃窗口）但云端已有同名条目：复用条目走版本更新，
+		// 否则知识库里会出现两条同名文件
+		mode = "对账更新"
+		updateID = cloudID
+	}
 
-	var entryID string
+	var entryID, contentHash string
 	ok := false
 	for attempt := 1; attempt <= 3 && !ok; attempt++ {
 		if attempt > 1 {
 			time.Sleep(3 * time.Second)
-			// 重试前重新取文件大小，防止上传中途文件还在变化
+			// 重试前重新取文件大小与时间，防止上传中途文件还在变化
 			if fi, err := os.Stat(path); err == nil {
-				size, mtime = fi.Size(), fi.ModTime().Unix()
+				snap = fileSnap{size: fi.Size(), mtime: fi.ModTime().Unix()}
 			}
 		}
-		entryID, err = w.up.upload(w.job.ParentEntryID, path, name, size, updateID)
+		entryID, contentHash, err = w.up.upload(w.job.ParentEntryID, path, name, snap, updateID)
 		if err == nil {
 			ok = true
 		} else {
@@ -679,22 +892,17 @@ func (w *watcher) handle(name string) {
 		w.mu.Unlock()
 		return
 	}
-	// md5_check 开启时记录上传时的内容哈希，供后续比对
-	contentHash := ""
-	if w.conf.MD5Check {
-		if h, err := fileMD5(path); err == nil {
-			contentHash = h
-		} else {
-			logf("[%s] %s 计算内容哈希失败（本次不记录）: %v", w.job.Name, name, err)
-		}
-	}
 	w.mu.Lock()
+	// 内容哈希由直传过程顺带算出，直接入库，不再为记录状态多读一遍整个文件
 	w.state.Files[name] = FileRec{
 		EntryID:   entryID,
-		Size:      size,
-		MtimeUnix: mtime,
+		Size:      snap.size,
+		MtimeUnix: snap.mtime,
 		MD5:       contentHash,
 		UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
+	}
+	if entryID != "" {
+		w.cloud[name] = entryID
 	}
 	// 清除"已入队"标记，恢复变化检测；已入库的 size/mtime 与扫描值一致，不会重复触发
 	if rec, ok2 := w.seen[name]; ok2 {
@@ -703,10 +911,10 @@ func (w *watcher) handle(name string) {
 	saveState(w.job.stateFile, w.state)
 	w.mu.Unlock()
 	if entryID != "" {
-		logf("[%s] ✅ %s（%s，%d 字节）已上传 → %s", w.job.Name, name, mode, size,
+		logf("[%s] ✅ %s（%s，%d 字节）已上传 → %s", w.job.Name, name, mode, snap.size,
 			"https://lexiangla.com/pages/"+entryID)
 	} else {
-		logf("[%s] ✅ %s（%s，%d 字节）已上传", w.job.Name, name, mode, size)
+		logf("[%s] ✅ %s（%s，%d 字节）已上传", w.job.Name, name, mode, snap.size)
 	}
 }
 
@@ -754,6 +962,46 @@ func logf(format string, args ...any) {
 // main
 // ---------------------------------------------------------------------------
 
+// 启动自检的尝试次数与退避基准，声明为变量便于测试缩短。
+var (
+	selfCheckAttempts = 3
+	selfCheckBackoff  = 2 * time.Second
+)
+
+// startJob 为一个任务做启动自检（有限重试 + 退避），通过后建立 watcher 并拉起上传线程；
+// 同时用云端条目列表初始化对账索引，供崩溃后按同名条目复用 entry_id。
+func startJob(cfg Config, jb resolvedJob, up *uploader, threads int) (*watcher, error) {
+	var lastErr error
+	for attempt := 1; attempt <= selfCheckAttempts; attempt++ {
+		if attempt > 1 {
+			time.Sleep(time.Duration(attempt-1) * selfCheckBackoff)
+		}
+		data, err := up.mc.call("entry_list_children", map[string]any{"parent_id": jb.ParentEntryID})
+		if err != nil {
+			lastErr = err
+			logf("[%s] 启动自检失败（第 %d 次尝试）: %v", jb.Name, attempt, err)
+			continue
+		}
+		w := &watcher{
+			conf:  cfg,
+			job:   jb,
+			up:    up,
+			state: loadState(jb.stateFile),
+			seen:  map[string]*scanRec{},
+			cloud: collectCloudEntries(data),
+			q:     newTaskQueue(),
+		}
+		for i := 0; i < threads; i++ {
+			go w.worker()
+		}
+		logf("[%s] 监控已启动: %s → 知识库根节点 %s", jb.Name, jb.WatchDir, jb.ParentEntryID)
+		logf("[%s] 同步已有文件: %v；上传记录: %s；并发线程: %d；云端已有条目: %d 个",
+			jb.Name, jb.SyncExisting, jb.stateFile, threads, len(w.cloud))
+		return w, nil
+	}
+	return nil, lastErr
+}
+
 func main() {
 	// Windows 控制台输出中文需要切换到 UTF-8 代码页
 	if runtime.GOOS == "windows" {
@@ -797,28 +1045,32 @@ func main() {
 		cfg.LogFile = "sync.log"
 	}
 
-	jobs, err := resolveJobs(&cfg)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "任务配置错误: %v\n", err)
-		os.Exit(1)
-	}
-	for _, jb := range jobs {
-		if _, err := os.Stat(jb.WatchDir); err != nil {
-			if err := os.MkdirAll(jb.WatchDir, 0755); err != nil {
-				fmt.Fprintf(os.Stderr, "[%s] 监控目录不可用且创建失败: %v\n", jb.Name, err)
-				os.Exit(1)
-			}
-		}
-	}
-
 	lf, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err == nil {
 		logWriter = lf
 		defer lf.Close()
 	}
 
-	mc := &mcpClient{cfg: cfg, http: &http.Client{Timeout: 60 * time.Second}}
-	up := &uploader{cfg: cfg, mc: mc}
+	jobs, err := resolveJobs(&cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "任务配置错误: %v\n", err)
+		os.Exit(1)
+	}
+	// 单个任务的监控目录不可用不该拖死其它任务：跳过该任务并记录原因
+	runnable := make([]resolvedJob, 0, len(jobs))
+	for _, jb := range jobs {
+		if _, err := os.Stat(jb.WatchDir); err != nil {
+			if err := os.MkdirAll(jb.WatchDir, 0755); err != nil {
+				logf("[%s] 监控目录不可用且创建失败，跳过该任务: %v", jb.Name, err)
+				continue
+			}
+		}
+		runnable = append(runnable, jb)
+	}
+	if len(runnable) == 0 {
+		logf("没有任何可运行的同步任务，请检查 jobs 中的 watch_dir")
+		os.Exit(1)
+	}
 
 	// 每个任务的并发上传线程数：配置缺省或越界时回落到安全范围
 	threads := cfg.Threads
@@ -829,28 +1081,63 @@ func main() {
 		threads = 32
 	}
 
-	watches := make([]*watcher, 0, len(jobs))
-	for _, jb := range jobs {
-		// 每个任务独立自检：验证该知识库位置可访问
-		if _, err := mc.call("entry_list_children", map[string]any{"parent_id": jb.ParentEntryID}); err != nil {
-			logf("[%s] 启动自检失败（parent_entry_id 可能无效或无权限）: %v", jb.Name, err)
-			os.Exit(1)
-		}
-		w := &watcher{
-			conf:  cfg,
-			job:   jb,
-			up:    up,
-			state: loadState(jb.stateFile),
-			seen:  map[string]*scanRec{},
-			q:     newTaskQueue(),
-		}
-		watches = append(watches, w)
-		for i := 0; i < threads; i++ {
-			go w.worker()
-		}
-		logf("[%s] 监控已启动: %s → 知识库根节点 %s", jb.Name, jb.WatchDir, jb.ParentEntryID)
-		logf("[%s] 同步已有文件: %v；上传记录: %s；并发线程: %d", jb.Name, jb.SyncExisting, jb.stateFile, threads)
+	mcpHTTP, putHTTP := newClients(threads)
+	mc := &mcpClient{cfg: cfg, http: mcpHTTP, put: putHTTP}
+	up := &uploader{cfg: cfg, mc: mc}
+
+	var activeMu sync.Mutex
+	var active []*watcher
+	addActive := func(w *watcher) {
+		activeMu.Lock()
+		active = append(active, w)
+		activeMu.Unlock()
 	}
+	snapshot := func() []*watcher {
+		activeMu.Lock()
+		defer activeMu.Unlock()
+		out := make([]*watcher, len(active))
+		copy(out, active)
+		return out
+	}
+
+	// 单个任务自检失败不再终止进程：该任务挂起，后台定期重试；
+	// 网关恢复或网络盘挂载后自动接上，其它任务照常运行
+	var pendingMu sync.Mutex
+	var pending []resolvedJob
+	for _, jb := range runnable {
+		w, err := startJob(cfg, jb, up, threads)
+		if err == nil {
+			addActive(w)
+			continue
+		}
+		logf("[%s] 启动自检连续失败，暂停该任务并继续其它任务；后台每 30 秒重试一次: %v", jb.Name, err)
+		pendingMu.Lock()
+		pending = append(pending, jb)
+		pendingMu.Unlock()
+	}
+
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			pendingMu.Lock()
+			if len(pending) == 0 {
+				pendingMu.Unlock()
+				continue
+			}
+			rest := make([]resolvedJob, 0, len(pending))
+			for _, jb := range pending {
+				w, err := startJob(cfg, jb, up, threads)
+				if err != nil {
+					rest = append(rest, jb)
+					continue
+				}
+				addActive(w)
+			}
+			pending = rest
+			pendingMu.Unlock()
+		}
+	}()
 
 	interval := time.Duration(cfg.PollInterval) * time.Second
 	if interval <= 0 {
@@ -859,27 +1146,17 @@ func main() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
-	// 启动时先做一轮基线扫描，并标记 firstScanDone
-	for _, w := range watches {
-		if err := w.scan(); err != nil {
-			logf("[%s] 扫描失败: %v", w.job.Name, err)
-		}
-		w.firstScanDone = true
-		// 基线文件：如果该任务开启了全量同步，视为待上传任务
-		if w.job.SyncExisting {
-			w.mu.Lock()
-			for name, rec := range w.seen {
-				if _, inState := w.state.Files[name]; !inState {
-					rec.stable = -1000
-					w.q.push(name, rec.size)
-				}
-			}
-			w.mu.Unlock()
-		}
+	// 首轮扫描：只有成功才算完成基线，失败的下一轮继续尝试
+	for _, w := range snapshot() {
+		w.initialScan()
 	}
 
 	for range ticker.C {
-		for _, w := range watches {
+		for _, w := range snapshot() {
+			if !w.firstScanDone {
+				w.initialScan()
+				continue
+			}
 			if err := w.scan(); err != nil {
 				logf("[%s] 扫描失败: %v", w.job.Name, err)
 			}
