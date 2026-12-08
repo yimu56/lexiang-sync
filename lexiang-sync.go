@@ -19,6 +19,7 @@
 package main
 
 import (
+	"container/heap"
 	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
@@ -32,6 +33,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -59,6 +62,7 @@ type Config struct {
 
 	Jobs         []Job  `json:"jobs,omitempty"`    // 多目录映射关系
 	PollInterval int    `json:"poll_interval_sec"` // 扫描间隔（秒）
+	Threads      int    `json:"transfer_threads"`  // 每个任务的并发上传线程数（默认 3，范围 1-32）
 	MD5Check     bool   `json:"md5_check"`         // 开启后触发上传前先比对内容哈希，一致则跳过
 	StateFile    string `json:"state_file"`        // 已上传记录文件（多任务时自动按任务名拆分）
 	LogFile      string `json:"log_file"`          // 运行日志文件
@@ -80,6 +84,7 @@ func defaultConfig() Config {
 	return Config{
 		MCPURL:        "https://mcp.lexiang-app.com/mcp",
 		PollInterval:  1,
+		Threads:       3,
 		MD5Check:      false,
 		StateFile:     "uploaded.json",
 		LogFile:       "sync.log",
@@ -171,20 +176,20 @@ func fileMD5(path string) (string, error) {
 type mcpClient struct {
 	cfg  Config
 	http *http.Client
-	seq  int
+	seq  atomic.Int64
 }
 
 // call 通过 tools/call 调用乐享业务工具。业务工具统一经 call_tool 委托。
 // 返回业务层 data 字段（map），并校验业务 code。
+// 可被多个上传线程并发调用：请求序号用原子计数，HTTP 客户端本身并发安全。
 func (c *mcpClient) call(tool string, args map[string]any) (map[string]any, error) {
-	c.seq++
 	inner := map[string]any{"tool_name": tool}
 	if args != nil {
 		inner["arguments"] = args
 	}
 	payload := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      c.seq,
+		"id":      c.seq.Add(1),
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "call_tool",
@@ -440,6 +445,67 @@ func (u *uploader) putFile(url, localPath, mime string, size int64) error {
 }
 
 // ---------------------------------------------------------------------------
+// 上传任务队列（按文件大小升序出队，小文件优先）
+// ---------------------------------------------------------------------------
+
+type task struct {
+	name string
+	size int64
+	seq  int64 // 同尺寸时按发现顺序
+}
+
+type taskHeap []task
+
+func (h taskHeap) Len() int { return len(h) }
+func (h taskHeap) Less(i, j int) bool {
+	if h[i].size != h[j].size {
+		return h[i].size < h[j].size
+	}
+	return h[i].seq < h[j].seq
+}
+func (h taskHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *taskHeap) Push(x any)   { *h = append(*h, x.(task)) }
+func (h *taskHeap) Pop() any {
+	old := *h
+	n := len(old)
+	it := old[n-1]
+	*h = old[:n-1]
+	return it
+}
+
+// taskQueue 无界优先队列：入队不阻塞，多个上传线程并发按「体积最小」取任务。
+type taskQueue struct {
+	mu    sync.Mutex
+	cond  *sync.Cond
+	items taskHeap
+	seq   int64
+}
+
+func newTaskQueue() *taskQueue {
+	q := &taskQueue{}
+	q.cond = sync.NewCond(&q.mu)
+	return q
+}
+
+func (q *taskQueue) push(name string, size int64) {
+	q.mu.Lock()
+	q.seq++
+	heap.Push(&q.items, task{name: name, size: size, seq: q.seq})
+	q.mu.Unlock()
+	q.cond.Signal()
+}
+
+// pop 阻塞取任务；队列为空时等待，直到有新任务入队。
+func (q *taskQueue) pop() task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for q.items.Len() == 0 {
+		q.cond.Wait()
+	}
+	return heap.Pop(&q.items).(task)
+}
+
+// ---------------------------------------------------------------------------
 // 目录监控（每个任务一个 watcher 实例）
 // ---------------------------------------------------------------------------
 
@@ -454,9 +520,10 @@ type watcher struct {
 	conf          Config
 	job           resolvedJob
 	up            *uploader
+	mu            sync.Mutex // 保护 state、seen（扫描线程与上传线程共用）
 	state         *State
 	seen          map[string]*scanRec
-	tasks         chan string
+	q             *taskQueue
 	firstScanDone bool
 }
 
@@ -478,6 +545,8 @@ func (w *watcher) scan() error {
 	if err != nil {
 		return err
 	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	for _, e := range entries {
 		if e.IsDir() || isExcluded(e.Name()) {
 			continue
@@ -521,104 +590,123 @@ func (w *watcher) scan() error {
 			continue
 		}
 		rec.stable = -1000 // 防止重复入队
-		select {
-		case w.tasks <- name:
-		default:
-			logf("[%s] 任务队列已满，%s 将在下轮扫描重试", w.job.Name, name)
-			rec.stable = 0
-		}
+		w.q.push(name, size)
 	}
 	return nil
 }
 
+// worker 上传线程：从优先队列取任务（体积最小的先传），可多线程并发。
 func (w *watcher) worker() {
-	for name := range w.tasks {
-		path := filepath.Join(w.job.WatchDir, name)
-		info, err := os.Stat(path)
-		if err != nil {
-			logf("[%s] 跳过 %s: 本地文件已不存在", w.job.Name, name)
-			continue
-		}
-		size, mtime := info.Size(), info.ModTime().Unix()
-		prev, inState := w.state.Files[name]
+	for {
+		t := w.q.pop()
+		w.handle(t.name)
+	}
+}
 
-		// MD5 校验：开启且已上传过、记录里有哈希时，内容一致则跳过上传，
-		// 同时把记录的 size/mtime 对齐到当前值，避免后续扫描反复触发
-		if w.conf.MD5Check && inState && prev.MD5 != "" && prev.EntryID != "" {
-			if hash, err := fileMD5(path); err == nil && hash == prev.MD5 {
-				rec := w.state.Files[name]
-				rec.Size, rec.MtimeUnix = size, mtime
-				rec.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
-				w.state.Files[name] = rec
-				saveState(w.job.stateFile, w.state)
-				if r, ok2 := w.seen[name]; ok2 {
-					r.stable = 0
-				}
-				logf("[%s] ⏭️ %s 内容哈希一致（%s），跳过上传", w.job.Name, name, hash[:8])
-				continue
-			}
+// handle 处理单个文件：校验 → 必要时跳过 → 三步上传 → 落状态。
+func (w *watcher) handle(name string) {
+	path := filepath.Join(w.job.WatchDir, name)
+	info, err := os.Stat(path)
+	if err != nil {
+		logf("[%s] 跳过 %s: 本地文件已不存在", w.job.Name, name)
+		// 复位观察状态：文件被删后又重建时还能重新入队，
+		// 否则 stable 会永久停在 -1000（已入队标记）
+		w.mu.Lock()
+		if rec, ok := w.seen[name]; ok {
+			rec.stable = 0
+			rec.baseline = false
 		}
+		w.mu.Unlock()
+		return
+	}
+	size, mtime := info.Size(), info.ModTime().Unix()
 
-		mode := "新建"
-		var updateID string
-		if inState && prev.EntryID != "" && (prev.Size != size || prev.MtimeUnix != mtime) {
-			mode = "更新版本"
-			updateID = prev.EntryID
-		}
+	w.mu.Lock()
+	prev, inState := w.state.Files[name]
+	w.mu.Unlock()
 
-		var entryID string
-		ok := false
-		for attempt := 1; attempt <= 3 && !ok; attempt++ {
-			if attempt > 1 {
-				time.Sleep(3 * time.Second)
-				// 重试前重新取文件大小，防止上传中途文件还在变化
-				if fi, err := os.Stat(path); err == nil {
-					size, mtime = fi.Size(), fi.ModTime().Unix()
-				}
+	// MD5 校验：开启且已上传过、记录里有哈希时，内容一致则跳过上传，
+	// 同时把记录的 size/mtime 对齐到当前值，避免后续扫描反复触发
+	if w.conf.MD5Check && inState && prev.MD5 != "" && prev.EntryID != "" {
+		if hash, err := fileMD5(path); err == nil && hash == prev.MD5 {
+			w.mu.Lock()
+			rec := w.state.Files[name]
+			rec.Size, rec.MtimeUnix = size, mtime
+			rec.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
+			w.state.Files[name] = rec
+			saveState(w.job.stateFile, w.state)
+			if r, ok2 := w.seen[name]; ok2 {
+				r.stable = 0
 			}
-			entryID, err = w.up.upload(w.job.ParentEntryID, path, name, size, updateID)
-			if err == nil {
-				ok = true
-			} else {
-				logf("[%s] %s 上传第 %d 次尝试失败: %v", w.job.Name, name, attempt, err)
+			w.mu.Unlock()
+			logf("[%s] ⏭️ %s 内容哈希一致（%s），跳过上传", w.job.Name, name, hash[:8])
+			return
+		}
+	}
+
+	mode := "新建"
+	var updateID string
+	if inState && prev.EntryID != "" && (prev.Size != size || prev.MtimeUnix != mtime) {
+		mode = "更新版本"
+		updateID = prev.EntryID
+	}
+
+	var entryID string
+	ok := false
+	for attempt := 1; attempt <= 3 && !ok; attempt++ {
+		if attempt > 1 {
+			time.Sleep(3 * time.Second)
+			// 重试前重新取文件大小，防止上传中途文件还在变化
+			if fi, err := os.Stat(path); err == nil {
+				size, mtime = fi.Size(), fi.ModTime().Unix()
 			}
 		}
-		if !ok {
-			logf("[%s] 放弃 %s: 连续 3 次失败，等待文件变化后重试", w.job.Name, name)
-			// 重置观察状态，让下轮扫描重新判定
-			if rec, ok2 := w.seen[name]; ok2 {
-				rec.stable = 0
-				rec.baseline = false
-			}
-			continue
+		entryID, err = w.up.upload(w.job.ParentEntryID, path, name, size, updateID)
+		if err == nil {
+			ok = true
+		} else {
+			logf("[%s] %s 上传第 %d 次尝试失败: %v", w.job.Name, name, attempt, err)
 		}
-		// md5_check 开启时记录上传时的内容哈希，供后续比对
-		contentHash := ""
-		if w.conf.MD5Check {
-			if h, err := fileMD5(path); err == nil {
-				contentHash = h
-			} else {
-				logf("[%s] %s 计算内容哈希失败（本次不记录）: %v", w.job.Name, name, err)
-			}
-		}
-		w.state.Files[name] = FileRec{
-			EntryID:   entryID,
-			Size:      size,
-			MtimeUnix: mtime,
-			MD5:       contentHash,
-			UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
-		}
-		// 清除"已入队"标记，恢复变化检测；已入库的 size/mtime 与扫描值一致，不会重复触发
+	}
+	if !ok {
+		logf("[%s] 放弃 %s: 连续 3 次失败，等待文件变化后重试", w.job.Name, name)
+		// 重置观察状态，让下轮扫描重新判定
+		w.mu.Lock()
 		if rec, ok2 := w.seen[name]; ok2 {
 			rec.stable = 0
+			rec.baseline = false
 		}
-		saveState(w.job.stateFile, w.state)
-		if entryID != "" {
-			logf("[%s] ✅ %s（%s，%d 字节）已上传 → %s", w.job.Name, name, mode, size,
-				"https://lexiangla.com/pages/"+entryID)
+		w.mu.Unlock()
+		return
+	}
+	// md5_check 开启时记录上传时的内容哈希，供后续比对
+	contentHash := ""
+	if w.conf.MD5Check {
+		if h, err := fileMD5(path); err == nil {
+			contentHash = h
 		} else {
-			logf("[%s] ✅ %s（%s，%d 字节）已上传", w.job.Name, name, mode, size)
+			logf("[%s] %s 计算内容哈希失败（本次不记录）: %v", w.job.Name, name, err)
 		}
+	}
+	w.mu.Lock()
+	w.state.Files[name] = FileRec{
+		EntryID:   entryID,
+		Size:      size,
+		MtimeUnix: mtime,
+		MD5:       contentHash,
+		UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
+	}
+	// 清除"已入队"标记，恢复变化检测；已入库的 size/mtime 与扫描值一致，不会重复触发
+	if rec, ok2 := w.seen[name]; ok2 {
+		rec.stable = 0
+	}
+	saveState(w.job.stateFile, w.state)
+	w.mu.Unlock()
+	if entryID != "" {
+		logf("[%s] ✅ %s（%s，%d 字节）已上传 → %s", w.job.Name, name, mode, size,
+			"https://lexiangla.com/pages/"+entryID)
+	} else {
+		logf("[%s] ✅ %s（%s，%d 字节）已上传", w.job.Name, name, mode, size)
 	}
 }
 
@@ -732,6 +820,15 @@ func main() {
 	mc := &mcpClient{cfg: cfg, http: &http.Client{Timeout: 60 * time.Second}}
 	up := &uploader{cfg: cfg, mc: mc}
 
+	// 每个任务的并发上传线程数：配置缺省或越界时回落到安全范围
+	threads := cfg.Threads
+	if threads <= 0 {
+		threads = 3
+	}
+	if threads > 32 {
+		threads = 32
+	}
+
 	watches := make([]*watcher, 0, len(jobs))
 	for _, jb := range jobs {
 		// 每个任务独立自检：验证该知识库位置可访问
@@ -745,12 +842,14 @@ func main() {
 			up:    up,
 			state: loadState(jb.stateFile),
 			seen:  map[string]*scanRec{},
-			tasks: make(chan string, 1000),
+			q:     newTaskQueue(),
 		}
 		watches = append(watches, w)
-		go w.worker()
+		for i := 0; i < threads; i++ {
+			go w.worker()
+		}
 		logf("[%s] 监控已启动: %s → 知识库根节点 %s", jb.Name, jb.WatchDir, jb.ParentEntryID)
-		logf("[%s] 同步已有文件: %v；上传记录: %s", jb.Name, jb.SyncExisting, jb.stateFile)
+		logf("[%s] 同步已有文件: %v；上传记录: %s；并发线程: %d", jb.Name, jb.SyncExisting, jb.stateFile, threads)
 	}
 
 	interval := time.Duration(cfg.PollInterval) * time.Second
@@ -768,12 +867,14 @@ func main() {
 		w.firstScanDone = true
 		// 基线文件：如果该任务开启了全量同步，视为待上传任务
 		if w.job.SyncExisting {
+			w.mu.Lock()
 			for name, rec := range w.seen {
 				if _, inState := w.state.Files[name]; !inState {
 					rec.stable = -1000
-					w.tasks <- name
+					w.q.push(name, rec.size)
 				}
 			}
+			w.mu.Unlock()
 		}
 	}
 

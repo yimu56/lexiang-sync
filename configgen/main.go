@@ -48,6 +48,7 @@ type Config struct {
 	MCPURL       string `json:"mcp_url"`
 	Token        string `json:"token"`
 	PollInterval int    `json:"poll_interval_sec"`
+	Threads      int    `json:"transfer_threads"`
 	MD5Check     bool   `json:"md5_check"`
 	StateFile    string `json:"state_file"`
 	LogFile      string `json:"log_file"`
@@ -267,6 +268,9 @@ func (s *server) loadConfig() Config {
 	if cfg.PollInterval == 0 {
 		cfg.PollInterval = 1
 	}
+	if cfg.Threads <= 0 {
+		cfg.Threads = 3
+	}
 	if cfg.StateFile == "" {
 		cfg.StateFile = "uploaded.json"
 	}
@@ -309,6 +313,7 @@ func (s *server) handleExisting(w http.ResponseWriter, r *http.Request) {
 		"token":            cfg.Token,
 		"mcp_url":          cfg.MCPURL,
 		"poll_interval":    cfg.PollInterval,
+		"threads":          cfg.Threads,
 		"md5_check":        cfg.MD5Check,
 		"sync_existing":    len(rows) > 0 && rows[0].SyncExisting,
 		"jobs":             rows,
@@ -428,6 +433,7 @@ func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
 		Token        string `json:"token"`
 		MCPURL       string `json:"mcp_url"`
 		PollInterval int    `json:"poll_interval"`
+		Threads      int    `json:"threads"`
 		MD5Check     bool   `json:"md5_check"`
 		SyncExisting bool   `json:"sync_existing"`
 		Jobs         []struct {
@@ -452,6 +458,7 @@ func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
 		MCPURL:       in.MCPURL,
 		Token:        in.Token,
 		PollInterval: in.PollInterval,
+		Threads:      in.Threads,
 		MD5Check:     in.MD5Check,
 		StateFile:    "uploaded.json",
 		LogFile:      "sync.log",
@@ -461,6 +468,12 @@ func (s *server) handleSave(w http.ResponseWriter, r *http.Request) {
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 1
+	}
+	if cfg.Threads <= 0 {
+		cfg.Threads = 3
+	}
+	if cfg.Threads > 32 {
+		cfg.Threads = 32
 	}
 	for i, j := range in.Jobs {
 		dir := strings.TrimSpace(j.WatchDir)

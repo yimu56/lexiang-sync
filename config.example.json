@@ -2,6 +2,7 @@
   "mcp_url": "https://mcp.lexiang-app.com/mcp",
   "token": "",
   "poll_interval_sec": 1,
+  "transfer_threads": 3,
   "md5_check": false,
   "state_file": "uploaded.json",
   "log_file": "sync.log",

@@ -209,10 +209,14 @@
         <span>扫描间隔（秒）</span>
         <input id="poll" type="number" min="1" value="1">
       </label>
+      <label class="field">
+        <span>传输线程数</span>
+        <input id="threads" type="number" min="1" max="32" value="3">
+      </label>
       <label class="check"><input id="md5" type="checkbox"> 开启 MD5 内容校验</label>
       <label class="check"><input id="syncExisting" type="checkbox"> 启动时上传目录中已有文件</label>
     </div>
-    <div class="hint">MD5 校验：内容未变化的文件（删除后原样重建）自动跳过。全量上传：勾选后启动时会先传一遍存量文件，之后照常增量。</div>
+    <div class="hint">传输线程数：同一任务并发上传的文件数，1-32，默认 3；队列始终按文件体积从小到大出队。MD5 校验：内容未变化的文件（删除后原样重建）自动跳过。全量上传：勾选后启动时会先传一遍存量文件，之后照常增量。</div>
   </div>
 
   <div class="card">
@@ -381,6 +385,7 @@ async function save() {
       body: JSON.stringify({
         token: $('token').value.trim(),
         poll_interval: parseInt($('poll').value, 10) || 1,
+        threads: parseInt($('threads').value, 10) || 3,
         md5_check: $('md5').checked,
         sync_existing: $('syncExisting').checked,
         jobs: rows
@@ -404,6 +409,7 @@ async function init() {
     const j = await r.json();
     $('token').value = j.token || '';
     $('poll').value = j.poll_interval || 1;
+    $('threads').value = j.threads || 3;
     $('md5').checked = !!j.md5_check;
     $('syncExisting').checked = !!j.sync_existing;
     $('cfgPath').textContent = j.config_path || '';
