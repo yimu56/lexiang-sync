@@ -92,6 +92,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o lexiang-config-gen.exe ./co
 随仓库附带一个本地 Web 版配置生成器，省去手写 `config.json`：
 
 - **自动拉取云端知识库**：填入访问令牌后，自动加载全部团队下的全部知识库（含分页）
+- **一键获取凭据**：点「获取凭据」在新标签打开 `https://lexiangla.com/ai/claw`，登录后复制 `lxmcp_` 令牌，回到页面点「粘贴填入」即可自动识别并填入（读取剪贴板需浏览器授权）
 - **左侧路径 / 右侧知识库**：每行一组映射，左侧输入本地目录，右侧下拉选择云端知识库
 - **B/S 架构**：本地起一个 HTTP 服务，浏览器操作，保存即写入 `config.json`（原文件自动备份为 `.bak`）
 

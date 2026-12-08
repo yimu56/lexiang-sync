@@ -116,10 +116,14 @@
   }
   button.primary:hover { opacity: .9; color: var(--accent-text); }
   button.ghost { padding: 8px 12px; }
+  button.accent { color: var(--accent); border-color: var(--accent); }
+  button.accent:hover { background: var(--accent); color: var(--accent-text); }
   button.danger { color: var(--err-text); }
   button.danger:hover { border-color: var(--err-text); color: var(--err-text); }
   button:disabled { opacity: .5; cursor: not-allowed; }
   .hint { color: var(--sub); font-size: 12px; margin-top: 10px; }
+  .hint.err { color: var(--err-text); }
+  .hint a { color: var(--accent); text-decoration: none; }
   .status { font-size: 13px; padding: 10px 14px; border-radius: 9px; margin-top: 16px; display: none; }
   .status.ok { display: block; background: var(--ok-bg); color: var(--ok-text); }
   .status.err { display: block; background: var(--err-bg); color: var(--err-text); }
@@ -161,6 +165,11 @@
       </div>
       <button class="ghost" id="toggleToken" type="button">显示</button>
       <button class="ghost" id="refreshKb" type="button">刷新知识库</button>
+    </div>
+    <div class="row">
+      <button class="accent" id="getToken" type="button">获取凭据</button>
+      <button class="ghost" id="pasteToken" type="button">粘贴填入</button>
+      <span class="hint" id="tokenHint" style="margin:0">在凭据页面登录后复制 lxmcp_ 开头的令牌</span>
     </div>
     <div class="hint">留空时不会自动拉取；填写后自动加载全部团队下的知识库。</div>
     <div class="status" id="kbStatus"></div>
@@ -381,6 +390,43 @@ $('toggleToken').onclick = () => {
   t.type = show ? 'text' : 'password';
   $('toggleToken').textContent = show ? '隐藏' : '显示';
 };
+const CLAW_URL = 'https://lexiangla.com/ai/claw';
+
+function setTokenHint(msg, isErr) {
+  const el = $('tokenHint');
+  el.textContent = msg;
+  el.className = 'hint' + (isErr ? ' err' : '');
+}
+
+$('getToken').onclick = () => {
+  const a = document.createElement('a');
+  a.href = CLAW_URL;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  a.click();
+  setTokenHint('已打开凭据页面：登录后复制 lxmcp_ 开头的令牌，回到本页点「粘贴填入」。');
+};
+
+$('pasteToken').onclick = async () => {
+  if (!navigator.clipboard || !navigator.clipboard.readText) {
+    setTokenHint('当前浏览器不支持读取剪贴板，请手动粘贴到输入框', true);
+    return;
+  }
+  try {
+    const text = await navigator.clipboard.readText();
+    const m = (text || '').match(/lxmcp_[A-Za-z0-9]+/);
+    if (!m) {
+      setTokenHint('剪贴板里没有找到 lxmcp_ 开头的令牌', true);
+      return;
+    }
+    $('token').value = m[0];
+    setTokenHint('已填入令牌（' + m[0].slice(0, 12) + '…），正在拉取知识库');
+    await loadKBs();
+  } catch (e) {
+    setTokenHint('浏览器未授权读取剪贴板，请手动粘贴到输入框', true);
+  }
+};
+
 $('token').addEventListener('change', loadKBs);
 init();
 </script>
