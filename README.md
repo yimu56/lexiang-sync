@@ -27,10 +27,20 @@ file_commit_upload       提交会话，正式创建知识库条目
 
 ## 编译
 
-仅依赖 Go 标准库，无 CGO，任何装有 Go 1.21+ 的环境可直接编译：
+仅依赖 Go 标准库，无 CGO，任何装有 Go 1.21+ 的环境可直接编译。
+
+**一键构建（Windows）**：双击 `build.bat`，或命令行执行 `build.bat`，产物输出到 `dist\`：
+
+```
+dist\lexiang-sync.exe         目录同步主程序
+dist\lexiang-config-gen.exe   配置生成器
+```
+
+**手动构建**：
 
 ```bash
-CGO_ENABLED=0 go build -ldflags "-s -w" -o lexiang-sync.exe .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o lexiang-sync.exe .
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o lexiang-config-gen.exe ./configgen
 ```
 
 ## 配置
@@ -126,6 +136,7 @@ lexiang-sync.exe -config D:\path\to\config.json
 lexiang-sync/
 ├── lexiang-sync.go        源码（单文件）
 ├── go.mod                 Go module 定义
+├── build.bat              一键构建脚本（输出 dist/）
 ├── config.example.json    配置示例
 ├── configgen/
 │   ├── main.go            配置生成器（本地 Web 服务）
