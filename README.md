@@ -7,6 +7,7 @@
 - **实时监控**：按可配置间隔（默认 1 秒）轮询目录，文件写入稳定（连续两轮大小与修改时间无变化）后才上传，避免拿到半成品
 - **增量同步**：新文件上传为知识库新条目；已有文件被修改时，自动读取原条目 file_id 上传为新版本
 - **防重复**：`uploaded.json` 记录已上传文件的 entry_id、大小、修改时间，重启后不会重传
+- **内容校验（可选）**：开启 `md5_check` 后，上传前先比对文件内容 MD5，内容未变化的文件（如删除后原样重建）自动跳过，避免冗余版本
 - **安全过滤**：自动跳过 `~$`、`.tmp`、`.part` 等临时与半成品文件
 - **失败重试**：单文件最多重试 3 次，失败后等文件变化再触发，不影响其他文件
 - **启动自检**：运行前校验 token 与目标知识库可达性，配置错误立即报错退出
@@ -43,6 +44,7 @@ CGO_ENABLED=0 go build -ldflags "-s -w" -o lexiang-sync.exe lexiang-sync.go
   "parent_entry_id": "（目标知识库根节点 entry_id）",
   "poll_interval_sec": 1,
   "sync_existing": false,
+  "md5_check": false,
   "state_file": "uploaded.json",
   "log_file": "sync.log"
 }
@@ -55,6 +57,7 @@ CGO_ENABLED=0 go build -ldflags "-s -w" -o lexiang-sync.exe lexiang-sync.go
 | `parent_entry_id` | 目标知识库根节点 ID，即知识库 URL `https://lexiangla.com/spaces/{space_id}` 对应根节点，可从知识库一级目录接口获取 |
 | `poll_interval_sec` | 扫描间隔（秒），默认 1 |
 | `sync_existing` | `true` 表示启动时把目录中已有文件全部上传；`false` 表示只处理启动后新出现或有变化的文件 |
+| `md5_check` | `true` 表示开启内容校验：触发上传前先比对 MD5，与上次上传记录一致则跳过（校验结果会随上传记录存档）。默认关闭 |
 | `state_file` / `log_file` | 上传记录与运行日志文件路径（相对程序目录） |
 
 ## 运行

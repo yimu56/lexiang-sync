@@ -16,6 +16,8 @@
 package main
 
 import (
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -36,20 +38,22 @@ import (
 // ---------------------------------------------------------------------------
 
 type Config struct {
-	MCPURL        string `json:"mcp_url"`         // 乐享 MCP 网关地址
-	Token         string `json:"token"`           // 访问令牌（lxmcp_ 开头）
-	WatchDir      string `json:"watch_dir"`       // 监控目录（绝对路径）
-	ParentEntryID string `json:"parent_entry_id"` // 目标知识库根节点 entry_id
+	MCPURL        string `json:"mcp_url"`           // 乐享 MCP 网关地址
+	Token         string `json:"token"`             // 访问令牌（lxmcp_ 开头）
+	WatchDir      string `json:"watch_dir"`         // 监控目录（绝对路径）
+	ParentEntryID string `json:"parent_entry_id"`   // 目标知识库根节点 entry_id
 	PollInterval  int    `json:"poll_interval_sec"` // 扫描间隔（秒）
-	SyncExisting  bool   `json:"sync_existing"`   // 启动时是否上传目录中已有文件
-	StateFile     string `json:"state_file"`      // 已上传记录文件
-	LogFile       string `json:"log_file"`        // 运行日志文件
+	SyncExisting  bool   `json:"sync_existing"`     // 启动时是否上传目录中已有文件
+	MD5Check      bool   `json:"md5_check"`         // 开启后触发上传前先比对内容哈希，一致则跳过
+	StateFile     string `json:"state_file"`        // 已上传记录文件
+	LogFile       string `json:"log_file"`          // 运行日志文件
 }
 
 type FileRec struct {
 	EntryID   string `json:"entry_id"`
 	Size      int64  `json:"size"`
 	MtimeUnix int64  `json:"mtime_unix"`
+	MD5       string `json:"md5,omitempty"` // 上传时的内容哈希（md5_check 开启时记录）
 	UpdatedAt string `json:"updated_at"`
 }
 
@@ -62,12 +66,27 @@ func defaultConfig() Config {
 		MCPURL:        "https://mcp.lexiang-app.com/mcp",
 		PollInterval:  1,
 		SyncExisting:  false,
+		MD5Check:      false,
 		StateFile:     "uploaded.json",
 		LogFile:       "sync.log",
 		WatchDir:      "",
 		ParentEntryID: "",
 		Token:         "",
 	}
+}
+
+// fileMD5 计算文件内容的 MD5 哈希（十六进制小写）。
+func fileMD5(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := md5.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // ---------------------------------------------------------------------------
@@ -446,6 +465,24 @@ func (w *watcher) worker() {
 		}
 		size, mtime := info.Size(), info.ModTime().Unix()
 		prev, inState := w.state.Files[name]
+
+		// MD5 校验：开启且已上传过、记录里有哈希时，内容一致则跳过上传，
+		// 同时把记录的 size/mtime 对齐到当前值，避免后续扫描反复触发
+		if w.cfg.MD5Check && inState && prev.MD5 != "" && prev.EntryID != "" {
+			if hash, err := fileMD5(path); err == nil && hash == prev.MD5 {
+				rec := w.state.Files[name]
+				rec.Size, rec.MtimeUnix = size, mtime
+				rec.UpdatedAt = time.Now().Format("2006-01-02 15:04:05")
+				w.state.Files[name] = rec
+				saveState(w.cfg.StateFile, w.state)
+				if r, ok2 := w.seen[name]; ok2 {
+					r.stable = 0
+				}
+				logf("⏭️ %s 内容哈希一致（%s），跳过上传", name, hash[:8])
+				continue
+			}
+		}
+
 		mode := "新建"
 		var updateID string
 		if inState && prev.EntryID != "" && (prev.Size != size || prev.MtimeUnix != mtime) {
@@ -479,10 +516,20 @@ func (w *watcher) worker() {
 			}
 			continue
 		}
+		// md5_check 开启时记录上传时的内容哈希，供后续比对
+		contentHash := ""
+		if w.cfg.MD5Check {
+			if h, err := fileMD5(path); err == nil {
+				contentHash = h
+			} else {
+				logf("%s 计算内容哈希失败（本次不记录）: %v", name, err)
+			}
+		}
 		w.state.Files[name] = FileRec{
 			EntryID:   entryID,
 			Size:      size,
 			MtimeUnix: mtime,
+			MD5:       contentHash,
 			UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
 		}
 		// 清除"已入队"标记，恢复变化检测；已入库的 size/mtime 与扫描值一致，不会重复触发

@@ -5,6 +5,7 @@
   "parent_entry_id": "",
   "poll_interval_sec": 1,
   "sync_existing": false,
+  "md5_check": false,
   "state_file": "uploaded.json",
   "log_file": "sync.log"
 }
