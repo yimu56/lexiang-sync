@@ -249,6 +249,102 @@ func (c *mcp) listSpacesOfTeam(teamID string) ([]kbitem, error) {
 	return out, nil
 }
 
+// entryInfo 云端条目的简要信息。知识库根节点的 entry_type 为 root，
+// 目录为 folder，其余类型（文档、文件）不在选择器的可选范围内。
+type entryInfo struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	ParentID  string `json:"parent_id"`
+	EntryType string `json:"entry_type"`
+	SpaceID   string `json:"space_id"`
+}
+
+// listFolders 列出指定父节点下的全部子文件夹，自动翻页并按 id 去重。
+func (c *mcp) listFolders(parentID string) ([]entryInfo, error) {
+	out := make([]entryInfo, 0, 32)
+	seen := map[string]bool{}
+	pageToken := ""
+	for i := 0; i < 20; i++ {
+		args := map[string]any{"parent_id": parentID}
+		if pageToken != "" {
+			args["page_token"] = pageToken
+		}
+		data, err := c.call("entry_list_children", args)
+		if err != nil {
+			return nil, err
+		}
+		raw, _ := data["entries"].([]any)
+		fresh := 0
+		for _, item := range raw {
+			m, _ := item.(map[string]any)
+			if m == nil {
+				continue
+			}
+			id, _ := m["id"].(string)
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			fresh++
+			if typ, _ := m["entry_type"].(string); typ != "folder" {
+				continue
+			}
+			name, _ := m["name"].(string)
+			parent, _ := m["parent_id"].(string)
+			space, _ := m["space_id"].(string)
+			out = append(out, entryInfo{
+				ID: id, Name: name, ParentID: parent, EntryType: "folder", SpaceID: space,
+			})
+		}
+		next, _ := data["next_page_token"].(string)
+		// 分页令牌不前进或整页都是已见过的条目时结束，避免网关不认 page_token 时死循环
+		if fresh == 0 || next == "" || next == pageToken {
+			break
+		}
+		pageToken = next
+	}
+	return out, nil
+}
+
+// describeEntry 读取单个条目详情。
+func (c *mcp) describeEntry(entryID string) (entryInfo, error) {
+	data, err := c.call("entry_describe_entry", map[string]any{"entry_id": entryID})
+	if err != nil {
+		return entryInfo{}, err
+	}
+	entry, _ := data["entry"].(map[string]any)
+	if entry == nil {
+		entry = data
+	}
+	id, _ := entry["id"].(string)
+	if id == "" {
+		id = entryID
+	}
+	name, _ := entry["name"].(string)
+	parent, _ := entry["parent_id"].(string)
+	typ, _ := entry["entry_type"].(string)
+	space, _ := entry["space_id"].(string)
+	return entryInfo{ID: id, Name: name, ParentID: parent, EntryType: typ, SpaceID: space}, nil
+}
+
+// entryChain 从知识库根节点向下走到目标条目，用于还原已选文件夹的路径。
+func (c *mcp) entryChain(entryID string) ([]entryInfo, error) {
+	chain := make([]entryInfo, 0, 4)
+	cur := entryID
+	for i := 0; i < 12 && cur != ""; i++ {
+		e, err := c.describeEntry(cur)
+		if err != nil {
+			return nil, err
+		}
+		chain = append([]entryInfo{e}, chain...)
+		if e.EntryType == "root" || e.ParentID == "" || e.ParentID == cur {
+			break
+		}
+		cur = e.ParentID
+	}
+	return chain, nil
+}
+
 // ---------------------------------------------------------------------------
 // HTTP 处理
 // ---------------------------------------------------------------------------
@@ -346,6 +442,60 @@ func (s *server) handleKBs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"items": items})
+}
+
+// POST /api/entries —— 列出知识库某个节点下的子文件夹，供选择同步目标
+func (s *server) handleEntries(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Token    string `json:"token"`
+		ParentID string `json:"parent_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	if in.Token == "" {
+		writeJSON(w, 400, map[string]any{"error": "请先填写访问令牌"})
+		return
+	}
+	if in.ParentID == "" {
+		writeJSON(w, 400, map[string]any{"error": "缺少父节点 ID"})
+		return
+	}
+	c := &mcp{url: defaultMCPURL, token: in.Token, http: &http.Client{Timeout: 60 * time.Second}}
+	items, err := c.listFolders(in.ParentID)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"parent_id": in.ParentID, "entries": items})
+}
+
+// POST /api/entry_path —— 还原条目的完整路径（知识库根节点 → 目标文件夹）
+func (s *server) handleEntryPath(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Token   string `json:"token"`
+		EntryID string `json:"entry_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSON(w, 400, map[string]any{"error": "请求格式错误"})
+		return
+	}
+	if in.Token == "" {
+		writeJSON(w, 400, map[string]any{"error": "请先填写访问令牌"})
+		return
+	}
+	if in.EntryID == "" {
+		writeJSON(w, 400, map[string]any{"error": "缺少条目 ID"})
+		return
+	}
+	c := &mcp{url: defaultMCPURL, token: in.Token, http: &http.Client{Timeout: 60 * time.Second}}
+	chain, err := c.entryChain(in.EntryID)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"entry_id": in.EntryID, "chain": chain})
 }
 
 // dirEntry 目录浏览返回的一个条目（磁盘或子目录）。
@@ -540,6 +690,8 @@ func main() {
 	mux.HandleFunc("/", s.handleIndex)
 	mux.HandleFunc("/api/existing", s.handleExisting)
 	mux.HandleFunc("/api/kbs", s.handleKBs)
+	mux.HandleFunc("/api/entries", s.handleEntries)
+	mux.HandleFunc("/api/entry_path", s.handleEntryPath)
 	mux.HandleFunc("/api/dirs", s.handleDirs)
 	mux.HandleFunc("/api/save", s.handleSave)
 

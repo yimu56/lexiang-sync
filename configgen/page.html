@@ -230,6 +230,22 @@
   .mapping-fields { display: grid; gap: 14px; }
   .path-row { display: flex; align-items: center; gap: 8px; }
   .path-row input { flex: 1; min-width: 0; }
+  .folder-row { display: flex; align-items: center; gap: 8px; }
+  .folder-row input { flex: 1; min-width: 0; cursor: pointer; }
+  .folder-row input[readonly] { color: var(--text); }
+  .cloud-crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin-bottom: 12px; }
+  .crumb {
+    border: 0;
+    background: transparent;
+    color: var(--accent);
+    padding: 4px 7px;
+    border-radius: 6px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .crumb:hover:not(:disabled) { background: var(--accent-soft); }
+  .crumb.current { color: var(--text); font-weight: 600; cursor: default; }
+  .crumb-sep { color: var(--text-3); font-size: 11px; }
   .row-error { display: none; color: var(--err); font-size: 12px; margin-top: -6px; }
   .row-error.show { display: block; }
 
@@ -371,6 +387,9 @@
   .dir-item:hover, .dir-item:focus-visible { background: var(--accent-soft); color: var(--accent); }
   .dir-item svg { flex: none; color: var(--text-3); }
   .dir-item .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .cloud-item { justify-content: space-between; }
+  .dir-arrow { margin-left: auto; color: var(--text-3); font-size: 15px; line-height: 1; }
+  .cloud-item:hover .dir-arrow, .cloud-item:focus-visible .dir-arrow { color: var(--accent); }
   .dir-empty { color: var(--text-3); font-size: 12px; padding: 16px 10px; }
   .modal-foot { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-top: 16px; }
   .path { color: var(--text-3); font-size: 11px; font-family: var(--mono); overflow-wrap: anywhere; }
@@ -444,7 +463,7 @@
         <div class="card-head">
           <div>
             <h2 id="mapTitle">目录映射</h2>
-            <p class="card-desc">每组「本地目录 → 云端知识库」，可添加多组。</p>
+            <p class="card-desc">每组「本地目录 → 云端位置」，可选择知识库下的子文件夹。</p>
           </div>
           <span class="count-badge" id="rowCount">1 组</span>
         </div>
@@ -541,6 +560,27 @@
   </div>
 </div>
 
+<div class="modal" id="cloudPicker" role="dialog" aria-modal="true" aria-labelledby="cloudPickerTitle">
+  <div class="modal-card">
+    <div class="modal-head">
+      <div>
+        <h3 id="cloudPickerTitle">选择云端文件夹</h3>
+        <p class="card-desc">选中文件夹后，新文件会直接上传到其中；不选则使用知识库根节点。</p>
+      </div>
+      <button class="btn btn-quiet btn-small" id="cloudCancelTop" type="button" aria-label="关闭云端目录选择">关闭</button>
+    </div>
+    <div class="cloud-crumbs" id="cloudCrumbs" aria-label="当前位置"></div>
+    <div class="dir-list" id="cloudList" aria-live="polite"></div>
+    <div class="modal-foot">
+      <span class="path" id="cloudTip"></span>
+      <span class="acts">
+        <button class="btn btn-quiet" id="cloudCancel" type="button">取消</button>
+        <button class="btn btn-primary" id="cloudOk" type="button">选择此文件夹</button>
+      </span>
+    </div>
+  </div>
+</div>
+
 <script>
 const $ = id => document.getElementById(id);
 let kbItems = [];
@@ -551,6 +591,9 @@ let lastConfig = '';
 let pickTarget = null;
 let curDir = '';
 let dirReqSeq = 0;
+let cloudRow = null;
+let cloudStack = [];
+let cloudSeq = 0;
 
 function setStatus(el, kind, msg) {
   el.className = 'status ' + kind;
@@ -663,6 +706,13 @@ function addRow(data = {}) {
         <span class="field-label">云端知识库</span>
         <select class="kb-select"></select>
       </label>
+      <label class="field">
+        <span class="field-label">云端文件夹</span>
+        <span class="folder-row">
+          <input type="text" class="folder-input" placeholder="知识库根目录（默认）" readonly>
+          <button type="button" class="btn btn-secondary btn-folder">选择</button>
+        </span>
+      </label>
       <span class="row-error"></span>
     </div>`;
 
@@ -673,11 +723,31 @@ function addRow(data = {}) {
   sel.setAttribute('aria-label', '映射 ' + n + ' 的云端知识库');
   fillSelect(sel, kbItems, data.parent_entry_id || '');
 
+  wrap._cloudEntryID = '';
+  wrap._cloudPath = null;
+  wrap._needsResolve = false;
+  const pid = data.parent_entry_id || '';
+  if (pid) {
+    if (kbItems.some(it => it.root_entry_id === pid)) {
+      wrap._cloudEntryID = '';
+    } else {
+      wrap._cloudEntryID = pid;
+      wrap._needsResolve = true;
+    }
+  }
+  setFolderDisplay(wrap);
+
   wrap.querySelector('.btn-browse').onclick = () => openPicker(input);
+  wrap.querySelector('.btn-folder').onclick = () => openCloudPicker(wrap);
+  wrap.querySelector('.folder-input').onclick = () => openCloudPicker(wrap);
   wrap.querySelector('.btn-remove').onclick = () => {
     if ($('rows').children.length === 1) {
       input.value = '';
       sel.value = '';
+      wrap._cloudEntryID = '';
+      wrap._cloudPath = null;
+      wrap._needsResolve = false;
+      setFolderDisplay(wrap);
       setRowError(wrap, '');
       markDirty();
       return;
@@ -687,27 +757,83 @@ function addRow(data = {}) {
     markDirty();
   };
   [input, sel].forEach(el => el.addEventListener('input', () => setRowError(wrap, '')));
+  sel.addEventListener('change', () => {
+    // 切换知识库后，原先选中的文件夹已不属于当前知识库，重置回根节点
+    wrap._cloudEntryID = '';
+    wrap._cloudPath = null;
+    wrap._needsResolve = false;
+    setFolderDisplay(wrap);
+    setRowError(wrap, targetUsedByOther(wrap, sel.value) ? '该云端位置已存在于其它映射中' : '');
+    markDirty();
+  });
 
   $('rows').appendChild(wrap);
   renumberRows();
   return wrap;
 }
 
+function kbNameOf(id) {
+  const it = kbItems.find(x => x.root_entry_id === id);
+  return it ? it.space : '';
+}
+
+function folderNames(row) {
+  const path = row._cloudPath || [];
+  return path.slice(1).map(x => x.name).filter(n => n && n !== '#ROOT#');
+}
+
+function setFolderDisplay(row) {
+  const input = row.querySelector('.folder-input');
+  const base = kbNameOf(row.querySelector('.kb-select').value) || '知识库';
+  const names = folderNames(row);
+  const label = names.length ? base + ' / ' + names.join(' / ') : '';
+  input.value = label;
+  input.title = label || '未选择文件夹时同步到知识库根节点';
+}
+
+function jobNameFor(row) {
+  const sel = row.querySelector('.kb-select');
+  const opt = sel.options[sel.selectedIndex];
+  const base = (opt && opt.dataset && opt.dataset.name) ? opt.dataset.name : '';
+  const names = folderNames(row);
+  return names.length ? base + '-' + names.join('-') : base;
+}
+
+function targetUsedByOther(row, target) {
+  if (!target) return false;
+  const key = target.toLowerCase();
+  return Array.from($('rows').children).some(other => {
+    if (other === row) return false;
+    const t = other._cloudEntryID || other.querySelector('.kb-select').value || '';
+    return t.toLowerCase() === key;
+  });
+}
+
+function markTargetInvalid(row) {
+  const el = row._cloudEntryID ? row.querySelector('.folder-input') : row.querySelector('.kb-select');
+  if (el) el.classList.add('invalid');
+}
+
 function validateRows() {
   const rows = Array.from($('rows').children);
-  const seen = new Set();
+  const seenPaths = new Set();
+  const targetFirst = new Map();
   let firstInvalid = null;
 
   rows.forEach(row => {
     const path = row.querySelector('.path-input');
     const sel = row.querySelector('.kb-select');
+    const folder = row.querySelector('.folder-input');
     const err = row.querySelector('.row-error');
     path.classList.remove('invalid');
     sel.classList.remove('invalid');
+    folder.classList.remove('invalid');
     err.textContent = '';
     err.classList.remove('show');
 
     const p = path.value.trim();
+    const target = row._cloudEntryID || sel.value;
+    const targetKey = target ? target.toLowerCase() : '';
     let msg = '';
     if (!p) {
       msg = '请填写本地目录';
@@ -715,13 +841,29 @@ function validateRows() {
     } else if (!sel.value) {
       msg = '请选择云端知识库';
       sel.classList.add('invalid');
+    } else if (row._needsResolve) {
+      msg = '已选云端文件夹无法解析，请重新选择';
+      folder.classList.add('invalid');
     } else {
       const key = p.toLowerCase();
-      if (seen.has(key)) {
+      if (seenPaths.has(key)) {
         msg = '该目录已存在于其它映射中';
         path.classList.add('invalid');
+      } else if (targetKey && targetFirst.has(targetKey)) {
+        msg = '该云端位置已存在于其它映射中';
+        markTargetInvalid(row);
+        // 同时标出先出现的那一行，避免保存时只有后一行报错
+        const first = targetFirst.get(targetKey);
+        if (first) {
+          const fe = first.querySelector('.row-error');
+          fe.textContent = '该云端位置已存在于其它映射中';
+          fe.classList.add('show');
+          markTargetInvalid(first);
+          if (!firstInvalid) firstInvalid = first;
+        }
       } else {
-        seen.add(key);
+        seenPaths.add(key);
+        if (targetKey) targetFirst.set(targetKey, row);
       }
     }
     if (msg) {
@@ -763,11 +905,170 @@ async function loadKBs() {
       const sel = row.querySelector('select');
       fillSelect(sel, kbItems, sel.value);
     });
+    await resolveCloudPaths();
   } catch (e) {
     setStatus($('kbStatus'), 'err', e.message);
   } finally {
     setButtonLoading($('refreshKb'), false);
   }
+}
+
+// resolveCloudPaths 把配置里已选的 folder entry_id 还原成「知识库 / 文件夹」路径，
+// 用于编辑旧配置时正确显示当前目标；解析失败的映射会在保存时被拦下。
+async function resolveCloudPaths() {
+  const token = $('token').value.trim();
+  if (!token) return;
+  for (const row of Array.from($('rows').children)) {
+    if (!row._needsResolve || !row._cloudEntryID) continue;
+    try {
+      const r = await fetch('/api/entry_path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, entry_id: row._cloudEntryID })
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || '解析失败');
+      const chain = j.chain || [];
+      if (!chain.length) throw new Error('条目路径为空');
+      const kb = kbItems.find(it => it.space_id === chain[0].space_id);
+      if (!kb) throw new Error('未找到该文件夹所属知识库');
+      row._cloudPath = chain.map(e => ({ id: e.id, name: e.name }));
+      row._cloudEntryID = chain.length > 1 ? chain[chain.length - 1].id : '';
+      row._needsResolve = false;
+      const sel = row.querySelector('.kb-select');
+      fillSelect(sel, kbItems, kb.root_entry_id);
+      setFolderDisplay(row);
+      setRowError(row, '');
+    } catch (e) {
+      setRowError(row, '无法解析已选云端文件夹：' + e.message);
+    }
+  }
+}
+
+function cloudPathLabel() {
+  return cloudStack.map((node, i) => {
+    if (i === 0) return kbNameOf(node.id) || node.name || '知识库';
+    return node.name;
+  }).join(' / ');
+}
+
+function renderCloudCrumbs() {
+  const box = $('cloudCrumbs');
+  box.innerHTML = '';
+  cloudStack.forEach((node, i) => {
+    if (i > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'crumb-sep';
+      sep.textContent = '/';
+      box.appendChild(sep);
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'crumb' + (i === cloudStack.length - 1 ? ' current' : '');
+    b.textContent = i === 0 ? (kbNameOf(node.id) || node.name || '知识库') : node.name;
+    b.disabled = i === cloudStack.length - 1;
+    b.onclick = () => {
+      cloudStack = cloudStack.slice(0, i + 1);
+      renderCloudCrumbs();
+      loadCloudEntries(node.id);
+    };
+    box.appendChild(b);
+  });
+}
+
+function renderCloudEntries(items) {
+  const box = $('cloudList');
+  box.innerHTML = '';
+  if (!items.length) {
+    const e = document.createElement('div');
+    e.className = 'dir-empty';
+    e.textContent = '该文件夹下没有子文件夹，可直接选择当前文件夹';
+    box.appendChild(e);
+    return;
+  }
+  items.forEach(it => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'dir-item cloud-item';
+    row.setAttribute('aria-label', it.name);
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = it.name;
+    row.appendChild(nm);
+    const arrow = document.createElement('span');
+    arrow.className = 'dir-arrow';
+    arrow.textContent = '›';
+    arrow.setAttribute('aria-hidden', 'true');
+    row.appendChild(arrow);
+    row.onclick = () => {
+      cloudStack.push({ id: it.id, name: it.name });
+      renderCloudCrumbs();
+      loadCloudEntries(it.id);
+    };
+    box.appendChild(row);
+  });
+}
+
+async function loadCloudEntries(id) {
+  const seq = ++cloudSeq;
+  const list = $('cloudList');
+  list.innerHTML = '<div class="dir-empty">正在读取云端目录…</div>';
+  $('cloudOk').disabled = true;
+  $('cloudTip').textContent = '';
+  try {
+    const r = await fetch('/api/entries', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: $('token').value.trim(), parent_id: id })
+    });
+    const j = await r.json();
+    if (seq !== cloudSeq) return;
+    if (!r.ok) throw new Error(j.error || '读取失败');
+    renderCloudEntries(j.entries || []);
+    $('cloudTip').textContent = '当前：' + cloudPathLabel();
+  } catch (e) {
+    if (seq !== cloudSeq) return;
+    list.innerHTML = '';
+    const d = document.createElement('div');
+    d.className = 'dir-empty';
+    d.textContent = e.message;
+    list.appendChild(d);
+    $('cloudTip').textContent = e.message;
+  } finally {
+    if (seq === cloudSeq) $('cloudOk').disabled = false;
+  }
+}
+
+function openCloudPicker(row) {
+  const sel = row.querySelector('.kb-select');
+  if (!sel.value) {
+    setRowError(row, '请先选择云端知识库');
+    sel.classList.add('invalid');
+    sel.focus();
+    return;
+  }
+  if (!$('token').value.trim()) {
+    setRowError(row, '请先填写访问令牌');
+    $('token').focus();
+    return;
+  }
+  cloudRow = row;
+  if (row._cloudPath && row._cloudPath.length && row._cloudPath[0].id === sel.value) {
+    cloudStack = row._cloudPath.map(n => ({ id: n.id, name: n.name }));
+  } else {
+    cloudStack = [{ id: sel.value, name: kbNameOf(sel.value) || '知识库' }];
+  }
+  $('cloudPicker').classList.add('open');
+  document.body.classList.add('modal-open');
+  renderCloudCrumbs();
+  loadCloudEntries(cloudStack[cloudStack.length - 1].id);
+}
+
+function closeCloudPicker() {
+  $('cloudPicker').classList.remove('open');
+  document.body.classList.remove('modal-open');
+  cloudRow = null;
+  cloudSeq++;
 }
 
 async function save() {
@@ -784,13 +1085,12 @@ async function save() {
   }
 
   const rows = Array.from($('rows').children).map(row => {
-    const input = row.querySelector('input[type=text]');
-    const sel = row.querySelector('select');
-    const opt = sel.options[sel.selectedIndex];
+    const input = row.querySelector('.path-input');
+    const sel = row.querySelector('.kb-select');
     return {
       watch_dir: input.value.trim(),
-      parent_entry_id: sel.value,
-      name: (opt && opt.dataset && opt.dataset.name) ? opt.dataset.name : ''
+      parent_entry_id: row._cloudEntryID || sel.value,
+      name: jobNameFor(row)
     };
   });
 
@@ -1008,8 +1308,25 @@ $('dirOk').onclick = () => {
   closePicker();
 };
 $('picker').addEventListener('click', e => { if (e.target === $('picker')) closePicker(); });
+
+$('cloudCancel').onclick = closeCloudPicker;
+$('cloudCancelTop').onclick = closeCloudPicker;
+$('cloudOk').onclick = () => {
+  if (!cloudRow || !cloudStack.length) return;
+  const node = cloudStack[cloudStack.length - 1];
+  cloudRow._cloudPath = cloudStack.map(n => ({ id: n.id, name: n.name }));
+  cloudRow._cloudEntryID = cloudStack.length > 1 ? node.id : '';
+  cloudRow._needsResolve = false;
+  setFolderDisplay(cloudRow);
+  const target = cloudRow._cloudEntryID || cloudRow.querySelector('.kb-select').value;
+  setRowError(cloudRow, targetUsedByOther(cloudRow, target) ? '该云端位置已存在于其它映射中' : '');
+  markDirty();
+  closeCloudPicker();
+};
+$('cloudPicker').addEventListener('click', e => { if (e.target === $('cloudPicker')) closeCloudPicker(); });
+
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') closePicker();
+  if (e.key === 'Escape') { closePicker(); closeCloudPicker(); }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault();
     save();
