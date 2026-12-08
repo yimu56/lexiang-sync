@@ -1,0 +1,10 @@
+{
+  "mcp_url": "https://mcp.lexiang-app.com/mcp",
+  "token": "",
+  "watch_dir": "",
+  "parent_entry_id": "",
+  "poll_interval_sec": 1,
+  "sync_existing": false,
+  "state_file": "uploaded.json",
+  "log_file": "sync.log"
+}

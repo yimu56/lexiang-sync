@@ -1,0 +1,641 @@
+// lexiang-sync —— 乐享知识库目录同步工具
+//
+// 监控本地目录，发现新文件或文件内容变化后，自动上传到指定的乐享知识库
+// （通过乐享 MCP 网关，三步流程：申请凭证 → PUT 直传 COS → 提交会话）。
+// 文件更新时走版本管理，不产生重复条目。
+//
+// 仅依赖 Go 标准库，CGO_ENABLED=0 可直接编译：
+//
+//	set CGO_ENABLED=0
+//	go build -ldflags "-s -w" -o lexiang-sync.exe lexiang-sync.go
+//
+// 运行前在同目录放置 config.json（首次运行会自动生成配置模板），然后：
+//
+//	lexiang-sync.exe
+//	lexiang-sync.exe -config D:\path\to\config.json
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// ---------------------------------------------------------------------------
+// 配置与状态
+// ---------------------------------------------------------------------------
+
+type Config struct {
+	MCPURL        string `json:"mcp_url"`         // 乐享 MCP 网关地址
+	Token         string `json:"token"`           // 访问令牌（lxmcp_ 开头）
+	WatchDir      string `json:"watch_dir"`       // 监控目录（绝对路径）
+	ParentEntryID string `json:"parent_entry_id"` // 目标知识库根节点 entry_id
+	PollInterval  int    `json:"poll_interval_sec"` // 扫描间隔（秒）
+	SyncExisting  bool   `json:"sync_existing"`   // 启动时是否上传目录中已有文件
+	StateFile     string `json:"state_file"`      // 已上传记录文件
+	LogFile       string `json:"log_file"`        // 运行日志文件
+}
+
+type FileRec struct {
+	EntryID   string `json:"entry_id"`
+	Size      int64  `json:"size"`
+	MtimeUnix int64  `json:"mtime_unix"`
+	UpdatedAt string `json:"updated_at"`
+}
+
+type State struct {
+	Files map[string]FileRec `json:"files"`
+}
+
+func defaultConfig() Config {
+	return Config{
+		MCPURL:        "https://mcp.lexiang-app.com/mcp",
+		PollInterval:  1,
+		SyncExisting:  false,
+		StateFile:     "uploaded.json",
+		LogFile:       "sync.log",
+		WatchDir:      "",
+		ParentEntryID: "",
+		Token:         "",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// MCP 客户端（streamable-http，无会话模式）
+// ---------------------------------------------------------------------------
+
+type mcpClient struct {
+	cfg  Config
+	http *http.Client
+	seq  int
+}
+
+// call 通过 tools/call 调用乐享业务工具。业务工具统一经 call_tool 委托。
+// 返回业务层 data 字段（map），并校验业务 code。
+func (c *mcpClient) call(tool string, args map[string]any) (map[string]any, error) {
+	c.seq++
+	inner := map[string]any{"tool_name": tool}
+	if args != nil {
+		inner["arguments"] = args
+	}
+	payload := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      c.seq,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "call_tool",
+			"arguments": inner,
+		},
+	}
+	buf, _ := json.Marshal(payload)
+	req, err := http.NewRequest(http.MethodPost, c.cfg.MCPURL, strings.NewReader(string(buf)))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("网关请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("网关返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 300))
+	}
+
+	var rpc struct {
+		Result json.RawMessage `json:"result"`
+		Error  *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &rpc); err != nil {
+		return nil, fmt.Errorf("网关响应解析失败: %w; body=%s", err, truncate(string(body), 300))
+	}
+	if rpc.Error != nil {
+		return nil, fmt.Errorf("JSON-RPC 错误 %d: %s", rpc.Error.Code, rpc.Error.Message)
+	}
+
+	// result 里可能是 structuredContent（直接是业务返回），也可能是 content[0].text 里的 JSON 字符串
+	var biz map[string]any
+	var sc struct {
+		StructuredContent map[string]any `json:"structuredContent"`
+		Content           []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(rpc.Result, &sc); err != nil {
+		return nil, fmt.Errorf("result 解析失败: %w", err)
+	}
+	if sc.IsError {
+		if len(sc.Content) > 0 {
+			return nil, errors.New(truncate(sc.Content[0].Text, 300))
+		}
+		return nil, errors.New("工具执行失败")
+	}
+	if sc.StructuredContent != nil {
+		biz = sc.StructuredContent
+	} else if len(sc.Content) > 0 {
+		if err := json.Unmarshal([]byte(sc.Content[0].Text), &biz); err != nil {
+			return nil, fmt.Errorf("业务响应解析失败: %w; text=%s", err, truncate(sc.Content[0].Text, 300))
+		}
+	} else {
+		return nil, errors.New("工具返回为空")
+	}
+
+	// 业务层校验：{"code":0,"message":"success","data":{...}}
+	if code, ok := num(biz, "code"); ok && code != 0 {
+		msg, _ := biz["message"].(string)
+		return nil, fmt.Errorf("业务错误 %v: %s", code, msg)
+	}
+	data, _ := biz["data"].(map[string]any)
+	if data == nil {
+		return biz, nil
+	}
+	return data, nil
+}
+
+// ---------------------------------------------------------------------------
+// JSON 辅助（对返回结构变化保持宽容）
+// ---------------------------------------------------------------------------
+
+func num(m map[string]any, key string) (float64, bool) {
+	v, ok := m[key].(float64)
+	return v, ok
+}
+
+// dig 在任意嵌套结构里查找第一个 string 类型的 key（广度优先）。
+func dig(m map[string]any, key string) string {
+	if v, ok := m[key].(string); ok && v != "" {
+		return v
+	}
+	queue := []map[string]any{m}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if v, ok := cur[key].(string); ok && v != "" {
+			return v
+		}
+		for _, vv := range cur {
+			switch t := vv.(type) {
+			case map[string]any:
+				queue = append(queue, t)
+			case []any:
+				for _, item := range t {
+					if mm, ok := item.(map[string]any); ok {
+						queue = append(queue, mm)
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) > n {
+		return string(r[:n]) + "..."
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// MIME 识别
+// ---------------------------------------------------------------------------
+
+var mimeByExt = map[string]string{
+	".pdf":  "application/pdf",
+	".doc":  "application/msword",
+	".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+	".xls":  "application/vnd.ms-excel",
+	".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+	".ppt":  "application/vnd.ms-powerpoint",
+	".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+	".png":  "image/png",
+	".jpg":  "image/jpeg",
+	".jpeg": "image/jpeg",
+	".gif":  "image/gif",
+	".webp": "image/webp",
+	".bmp":  "image/bmp",
+	".svg":  "image/svg+xml",
+	".md":   "text/markdown",
+	".txt":  "text/plain",
+	".csv":  "text/csv",
+	".json": "application/json",
+	".xml":  "application/xml",
+	".html": "text/html",
+	".htm":  "text/html",
+	".zip":  "application/zip",
+	".7z":   "application/x-7z-compressed",
+	".rar":  "application/vnd.rar",
+	".gz":   "application/gzip",
+	".mp4":  "video/mp4",
+	".mov":  "video/quicktime",
+	".mp3":  "audio/mpeg",
+	".wav":  "audio/wav",
+}
+
+func mimeOf(name string) string {
+	ext := strings.ToLower(filepath.Ext(name))
+	if m, ok := mimeByExt[ext]; ok {
+		return m
+	}
+	return "application/octet-stream"
+}
+
+// ---------------------------------------------------------------------------
+// 上传器
+// ---------------------------------------------------------------------------
+
+type uploader struct {
+	cfg Config
+	mc  *mcpClient
+}
+
+// upload 完整三步：申请凭证 → PUT 直传 → 提交。
+// updateEntryID 非空表示更新已有文件条目（parent_entry_id 传条目自身 ID）。
+func (u *uploader) upload(localPath, name string, size int64, updateEntryID string) (string, error) {
+	applyArgs := map[string]any{
+		"parent_entry_id": u.cfg.ParentEntryID,
+		"name":            name,
+		"size":            size,
+		"mime_type":       mimeOf(name),
+		"upload_type":     "PRE_SIGNED_URL",
+	}
+	var fileID string
+	if updateEntryID != "" {
+		// 更新场景：先取条目详情，target_id 即 file_id；parent_entry_id 填条目自身
+		desc, err := u.mc.call("entry_describe_entry", map[string]any{"entry_id": updateEntryID})
+		if err != nil {
+			return "", fmt.Errorf("读取条目详情失败: %w", err)
+		}
+		fileID = dig(desc, "target_id")
+		if fileID == "" {
+			return "", errors.New("条目详情中未找到 target_id（file_id），无法更新")
+		}
+		applyArgs["parent_entry_id"] = updateEntryID
+		applyArgs["file_id"] = fileID
+	}
+
+	sess, err := u.mc.call("file_apply_upload", applyArgs)
+	if err != nil {
+		return "", fmt.Errorf("申请上传凭证失败: %w", err)
+	}
+	sessionID := dig(sess, "session_id")
+	uploadURL := dig(sess, "upload_url")
+	if sessionID == "" || uploadURL == "" {
+		return "", errors.New("上传凭证响应缺少 session_id 或 upload_url")
+	}
+
+	if err := u.putFile(uploadURL, localPath, mimeOf(name), size); err != nil {
+		return "", fmt.Errorf("直传存储失败: %w", err)
+	}
+
+	committed, err := u.mc.call("file_commit_upload", map[string]any{"session_id": sessionID})
+	if err != nil {
+		return "", fmt.Errorf("提交上传会话失败: %w", err)
+	}
+	entryID := dig(committed, "entry_id")
+	if entryID == "" {
+		entryID = dig(committed, "id")
+	}
+	return entryID, nil
+}
+
+func (u *uploader) putFile(url, localPath, mime string, size int64) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	req, err := http.NewRequest(http.MethodPut, url, f)
+	if err != nil {
+		return err
+	}
+	// 预签名 URL 通常将 content-length 列入签名头，必须显式带上真实长度
+	req.ContentLength = size
+	req.Header.Set("Content-Type", mime)
+	resp, err := u.mc.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("存储端返回 HTTP %d: %s", resp.StatusCode, truncate(string(body), 200))
+	}
+	io.Copy(io.Discard, resp.Body)
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// 目录监控
+// ---------------------------------------------------------------------------
+
+type scanRec struct {
+	size    int64
+	mtime   int64
+	stable  int
+	baseline bool // 首次观察到（未上传，仅作为基线）
+}
+
+type watcher struct {
+	cfg           Config
+	up            *uploader
+	state         *State
+	seen          map[string]*scanRec
+	tasks         chan string
+	firstScanDone bool
+}
+
+var excludeExts = map[string]bool{
+	".tmp": true, ".temp": true, ".part": true, ".partial": true,
+	".crdownload": true, ".download": true, ".swp": true, ".bak": true,
+}
+
+func isExcluded(name string) bool {
+	base := filepath.Base(name)
+	if strings.HasPrefix(base, "~$") || strings.HasPrefix(base, ".") {
+		return true
+	}
+	return excludeExts[strings.ToLower(filepath.Ext(base))]
+}
+
+func (w *watcher) scan() error {
+	entries, err := os.ReadDir(w.cfg.WatchDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || isExcluded(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		name := e.Name()
+		size := info.Size()
+		mtime := info.ModTime().Unix()
+
+		rec, ok := w.seen[name]
+		if !ok {
+			// 第一次扫描时观察到的文件标记为启动基线；运行期间新出现的文件不算基线
+			isBaseline := !w.firstScanDone
+			w.seen[name] = &scanRec{size: size, mtime: mtime, stable: 0, baseline: isBaseline}
+			continue
+		}
+		if rec.stable == -1000 { // 已入队，等待上传完成
+			continue
+		}
+		if rec.size != size || rec.mtime != mtime {
+			rec.size, rec.mtime, rec.stable = size, mtime, 0
+			rec.baseline = false
+			continue
+		}
+		rec.stable++
+		if rec.stable < 2 { // 连续两轮扫描无变化，视为写入完成
+			continue
+		}
+
+		prev, inState := w.state.Files[name]
+		needNew := !inState
+		needUpdate := inState && (prev.Size != size || prev.MtimeUnix != mtime)
+		// 启动基线文件：未开启全量同步时不处理，仅作为后续变化检测的参照
+		if rec.baseline && needNew && !w.cfg.SyncExisting {
+			continue
+		}
+		if !needNew && !needUpdate {
+			continue
+		}
+		rec.stable = -1000 // 防止重复入队
+		select {
+		case w.tasks <- name:
+		default:
+			logf("任务队列已满，%s 将在下轮扫描重试", name)
+			rec.stable = 0
+		}
+	}
+	return nil
+}
+
+func (w *watcher) worker() {
+	for name := range w.tasks {
+		path := filepath.Join(w.cfg.WatchDir, name)
+		info, err := os.Stat(path)
+		if err != nil {
+			logf("跳过 %s: 本地文件已不存在", name)
+			continue
+		}
+		size, mtime := info.Size(), info.ModTime().Unix()
+		prev, inState := w.state.Files[name]
+		mode := "新建"
+		var updateID string
+		if inState && prev.EntryID != "" && (prev.Size != size || prev.MtimeUnix != mtime) {
+			mode = "更新版本"
+			updateID = prev.EntryID
+		}
+
+		var entryID string
+		ok := false
+		for attempt := 1; attempt <= 3 && !ok; attempt++ {
+			if attempt > 1 {
+				time.Sleep(3 * time.Second)
+				// 重试前重新取文件大小，防止上传中途文件还在变化
+				if fi, err := os.Stat(path); err == nil {
+					size, mtime = fi.Size(), fi.ModTime().Unix()
+				}
+			}
+			entryID, err = w.up.upload(path, name, size, updateID)
+			if err == nil {
+				ok = true
+			} else {
+				logf("%s 上传第 %d 次尝试失败: %v", name, attempt, err)
+			}
+		}
+		if !ok {
+			logf("放弃 %s: 连续 3 次失败，等待文件变化后重试", name)
+			// 重置观察状态，让下轮扫描重新判定
+			if rec, ok2 := w.seen[name]; ok2 {
+				rec.stable = 0
+				rec.baseline = false
+			}
+			continue
+		}
+		w.state.Files[name] = FileRec{
+			EntryID:   entryID,
+			Size:      size,
+			MtimeUnix: mtime,
+			UpdatedAt: time.Now().Format("2006-01-02 15:04:05"),
+		}
+		// 清除"已入队"标记，恢复变化检测；已入库的 size/mtime 与扫描值一致，不会重复触发
+		if rec, ok2 := w.seen[name]; ok2 {
+			rec.stable = 0
+		}
+		saveState(w.cfg.StateFile, w.state)
+		if entryID != "" {
+			logf("✅ %s（%s，%d 字节）已上传 → %s", name, mode, size,
+				"https://lexiangla.com/pages/"+entryID)
+		} else {
+			logf("✅ %s（%s，%d 字节）已上传", name, mode, size)
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 状态持久化
+// ---------------------------------------------------------------------------
+
+func loadState(path string) *State {
+	s := &State{Files: map[string]FileRec{}}
+	if buf, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(buf, s)
+		if s.Files == nil {
+			s.Files = map[string]FileRec{}
+		}
+	}
+	return s
+}
+
+func saveState(path string, s *State) {
+	buf, _ := json.MarshalIndent(s, "", "  ")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, buf, 0644); err != nil {
+		logf("状态文件写入失败: %v", err)
+		return
+	}
+	os.Rename(tmp, path)
+}
+
+// ---------------------------------------------------------------------------
+// 日志（同时输出到控制台与文件）
+// ---------------------------------------------------------------------------
+
+var logWriter *os.File
+
+func logf(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	line := time.Now().Format("2006-01-02 15:04:05") + "  " + msg
+	log.Println(msg)
+	if logWriter != nil {
+		fmt.Fprintln(logWriter, line)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// main
+// ---------------------------------------------------------------------------
+
+func main() {
+	// Windows 控制台输出中文需要切换到 UTF-8 代码页
+	if runtime.GOOS == "windows" {
+		kernel32 := syscall.NewLazyDLL("kernel32.dll")
+		kernel32.NewProc("SetConsoleOutputCP").Call(65001)
+	}
+
+	cfgPath := flag.String("config", "config.json", "配置文件路径")
+	flag.Parse()
+
+	cfg := defaultConfig()
+	if buf, err := os.ReadFile(*cfgPath); err == nil {
+		if err := json.Unmarshal(buf, &cfg); err != nil {
+			fmt.Fprintf(os.Stderr, "配置文件解析失败: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		// 没有配置文件时写出一份默认配置，便于修改
+		buf, _ := json.MarshalIndent(cfg, "", "  ")
+		os.WriteFile(*cfgPath, append(buf, '\n'), 0644)
+		fmt.Printf("已生成配置模板 %s，填写 token、watch_dir、parent_entry_id 后重新运行\n", *cfgPath)
+		os.Exit(0)
+	}
+
+	if cfg.Token == "" || cfg.WatchDir == "" || cfg.ParentEntryID == "" {
+		fmt.Fprintln(os.Stderr, "配置不完整：token、watch_dir、parent_entry_id 均为必填")
+		os.Exit(1)
+	}
+	if cfg.StateFile == "" {
+		cfg.StateFile = "uploaded.json"
+	}
+	if cfg.LogFile == "" {
+		cfg.LogFile = "sync.log"
+	}
+	if _, err := os.Stat(cfg.WatchDir); err != nil {
+		if err := os.MkdirAll(cfg.WatchDir, 0755); err != nil {
+			fmt.Fprintf(os.Stderr, "监控目录不可用且创建失败: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	lf, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err == nil {
+		logWriter = lf
+		defer lf.Close()
+	}
+
+	state := loadState(cfg.StateFile)
+	mc := &mcpClient{cfg: cfg, http: &http.Client{Timeout: 60 * time.Second}}
+	up := &uploader{cfg: cfg, mc: mc}
+	w := &watcher{
+		cfg:   cfg,
+		up:    up,
+		state: state,
+		seen:  map[string]*scanRec{},
+		tasks: make(chan string, 1000),
+	}
+
+	// 启动自检：验证 token 与目标知识库可访问
+	if _, err := mc.call("entry_list_children", map[string]any{"parent_id": cfg.ParentEntryID}); err != nil {
+		logf("启动自检失败（token 或 parent_entry_id 可能无效）: %v", err)
+		os.Exit(1)
+	}
+
+	go w.worker()
+	logf("监控已启动: %s → 乐享知识库（根节点 %s）", cfg.WatchDir, cfg.ParentEntryID)
+	logf("同步已有文件: %v；扫描间隔: %ds；上传记录: %s", cfg.SyncExisting, cfg.PollInterval, cfg.StateFile)
+
+	interval := time.Duration(cfg.PollInterval) * time.Second
+	if interval <= 0 {
+		interval = time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	// 启动时先做一轮基线扫描，并标记 firstScanDone
+	if err := w.scan(); err != nil {
+		logf("扫描失败: %v", err)
+	}
+	w.firstScanDone = true
+	// 基线文件：如果开启了全量同步，视为待上传任务
+	if cfg.SyncExisting {
+		for name, rec := range w.seen {
+			if _, inState := state.Files[name]; !inState {
+				rec.stable = -1000
+				w.tasks <- name
+			}
+		}
+	}
+
+	for range ticker.C {
+		if err := w.scan(); err != nil {
+			logf("扫描失败: %v", err)
+		}
+	}
+}

@@ -1,0 +1,11 @@
+# 构建产物
+lexiang-sync.exe
+*.exe
+
+# 含敏感凭证与运行时数据的本地文件
+config.json
+uploaded.json
+sync.log
+
+# Go
+*.tmp
