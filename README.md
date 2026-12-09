@@ -14,6 +14,7 @@
 - **失败重试**：单文件最多重试 3 次，失败后等文件变化再触发，不影响其他文件
 - **大文件上传**：直传请求不设总超时，按实际进展判断，只有连续 120 秒没有任何字节发出才中止；上行带宽低或文件体积大都不会被固定超时误杀
 - **启动自检**：运行前逐任务校验目标知识库可达性，失败时做有限次退避重试；仍然失败则只暂停该任务并由后台定期重试，其它任务照常运行
+- **后台常驻**：默认以原生窗口运行，关闭窗口时可选择退出或最小化到后台；最小化后从任务栏通知区域的图标恢复，托盘菜单还提供打开日志与退出；同一配置文件只允许一个实例，避免重复上传
 
 ## 工作原理
 
@@ -41,9 +42,11 @@ dist\lexiang-config-gen.exe   配置生成器
 **手动构建**：
 
 ```bash
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o lexiang-sync.exe .
+CGO_ENABLED=0 go build -trimpath -ldflags "-H windowsgui -s -w" -o lexiang-sync.exe .
 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o lexiang-config-gen.exe ./configgen
 ```
+
+注意：`go run .` 或不带 `-H windowsgui` 的 `go build` 会生成控制台子系统程序，运行时仍会出现黑色控制台窗口；需要无黑窗的发行版请用 `build.bat` 或上述带 `-H windowsgui` 的命令。
 
 ## 配置
 
@@ -122,9 +125,17 @@ lexiang-config-gen.exe -config ..\lexiang-sync\config.json   # 指定读写的�
 ```bash
 lexiang-sync.exe
 lexiang-sync.exe -config D:\path\to\config.json
+lexiang-sync.exe -console          # 调试模式：额外打开控制台查看实时日志
 ```
 
-运行后控制台与日志文件同步输出，日志带任务名前缀，示例：
+默认以原生窗口运行，窗口内显示配置文件、日志文件与任务数，并提供「打开日志」「最小化到后台」「退出程序」三个按钮。点击窗口关闭按钮会询问：
+
+- **是**：退出同步程序
+- **否**：最小化到后台继续同步，从任务栏通知区域双击图标恢复窗口
+
+最小化后托盘菜单提供「显示主窗口」「最小化到后台」「打开日志」「退出程序」。同一个 `config.json` 只允许一个进程运行，重复启动会提示并从托盘恢复已有窗口。
+
+日志始终写入 `log_file`；需要实时控制台输出时使用 `-console`。日志带任务名前缀，示例：
 
 ```
 2026-12-08 14:31:20  [唐诗] 监控已启动: C:\docs\唐诗 → 知识库根节点 {parent_entry_id}
@@ -136,6 +147,7 @@ lexiang-sync.exe -config D:\path\to\config.json
 ## 注意事项
 
 - token 属于敏感凭证，`config.json` 已列入 `.gitignore`，请勿提交到公开仓库
+- 默认无控制台窗口，运行日志写入 `log_file`；需要实时查看时用 `-console` 启动
 - 目标知识库的写入权限由 token 对应账号决定；无权限或 `parent_entry_id` 无效时启动自检失败，该任务被暂停并每 30 秒重试一次，其余任务不受影响
 - 上传内容不做转换，本地文件以附件形式进入知识库
 - 目录监控为轮询模式，适合文档类同步场景；超大文件建议适当调大 `poll_interval_sec`
@@ -144,7 +156,8 @@ lexiang-sync.exe -config D:\path\to\config.json
 
 ```
 lexiang-sync/
-├── lexiang-sync.go        源码（单文件）
+├── lexiang-sync.go        同步主程序源码
+├── tray_windows.go        Windows 主窗口与托盘
 ├── go.mod                 Go module 定义
 ├── build.bat              一键构建脚本（输出 dist/）
 ├── config.example.json    配置示例

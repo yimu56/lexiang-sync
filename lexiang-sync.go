@@ -33,11 +33,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -1003,19 +1001,26 @@ func startJob(cfg Config, jb resolvedJob, up *uploader, threads int) (*watcher, 
 }
 
 func main() {
-	// Windows 控制台输出中文需要切换到 UTF-8 代码页
-	if runtime.GOOS == "windows" {
-		kernel32 := syscall.NewLazyDLL("kernel32.dll")
-		kernel32.NewProc("SetConsoleOutputCP").Call(65001)
+	cfgPath := flag.String("config", "config.json", "配置文件路径")
+	consoleMode := flag.Bool("console", false, "保留控制台窗口，便于查看运行日志")
+	flag.Parse()
+
+	consoleModeActive = *consoleMode
+	if consoleModeActive {
+		attachConsole("乐享同步 · 目录同步")
 	}
 
-	cfgPath := flag.String("config", "config.json", "配置文件路径")
-	flag.Parse()
+	absCfg, _ := filepath.Abs(*cfgPath)
+	// 同一个配置文件只允许一个进程，避免窗口隐藏后再次双击产生双份上传
+	if absCfg != "" && !acquireSingleInstance(absCfg) {
+		notifyAlreadyRunning()
+		return
+	}
 
 	cfg := defaultConfig()
 	if buf, err := os.ReadFile(*cfgPath); err == nil {
 		if err := json.Unmarshal(buf, &cfg); err != nil {
-			fmt.Fprintf(os.Stderr, "配置文件解析失败: %v\n", err)
+			reportError("配置文件解析失败", err.Error())
 			os.Exit(1)
 		}
 		// 配置里未写 jobs 字段时清掉模板残留的默认任务，
@@ -1030,12 +1035,12 @@ func main() {
 		// 没有配置文件时写出一份模板，便于修改
 		buf, _ := json.MarshalIndent(cfg, "", "  ")
 		os.WriteFile(*cfgPath, append(buf, '\n'), 0644)
-		fmt.Printf("已生成配置模板 %s，填写 token 与 jobs 中的目录映射后重新运行\n", *cfgPath)
+		reportInfo("乐享同步", "已生成配置模板 "+*cfgPath+"\r\n\r\n填写 token 与 jobs 中的目录映射后重新运行。")
 		os.Exit(0)
 	}
 
 	if cfg.Token == "" {
-		fmt.Fprintln(os.Stderr, "配置不完整：token 为必填项")
+		reportError("配置不完整", "token 为必填项，请在 config.json 中填写后重新运行。")
 		os.Exit(1)
 	}
 	if cfg.StateFile == "" {
@@ -1044,6 +1049,7 @@ func main() {
 	if cfg.LogFile == "" {
 		cfg.LogFile = "sync.log"
 	}
+	absLog, _ := filepath.Abs(cfg.LogFile)
 
 	lf, err := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err == nil {
@@ -1053,7 +1059,7 @@ func main() {
 
 	jobs, err := resolveJobs(&cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "任务配置错误: %v\n", err)
+		reportError("任务配置错误", err.Error())
 		os.Exit(1)
 	}
 	// 单个任务的监控目录不可用不该拖死其它任务：跳过该任务并记录原因
@@ -1068,8 +1074,24 @@ func main() {
 		runnable = append(runnable, jb)
 	}
 	if len(runnable) == 0 {
-		logf("没有任何可运行的同步任务，请检查 jobs 中的 watch_dir")
+		reportError("没有可运行的任务", "请检查 config.json 中 jobs 的 watch_dir 是否存在且可写。")
 		os.Exit(1)
+	}
+
+	// 后台常驻：主窗口 + 托盘图标；关闭窗口时询问「退出 / 最小化到后台」
+	exitCh := make(chan struct{}, 1)
+	requestExit := func(reason string) {
+		select {
+		case exitCh <- struct{}{}:
+			logf("%s，正在退出", reason)
+		default:
+		}
+	}
+	if !consoleModeActive {
+		info := desktopInfo{ConfigPath: absCfg, LogPath: absLog, Jobs: len(runnable)}
+		if ui := initDesktopUI(info, func() { requestExit("收到退出请求") }); ui != nil {
+			defer ui.Stop()
+		}
 	}
 
 	// 每个任务的并发上传线程数：配置缺省或越界时回落到安全范围
@@ -1151,15 +1173,21 @@ func main() {
 		w.initialScan()
 	}
 
-	for range ticker.C {
-		for _, w := range snapshot() {
-			if !w.firstScanDone {
-				w.initialScan()
-				continue
+	for {
+		select {
+		case <-ticker.C:
+			for _, w := range snapshot() {
+				if !w.firstScanDone {
+					w.initialScan()
+					continue
+				}
+				if err := w.scan(); err != nil {
+					logf("[%s] 扫描失败: %v", w.job.Name, err)
+				}
 			}
-			if err := w.scan(); err != nil {
-				logf("[%s] 扫描失败: %v", w.job.Name, err)
-			}
+		case <-exitCh:
+			logf("已停止同步，进程退出")
+			return
 		}
 	}
 }

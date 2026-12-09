@@ -26,7 +26,7 @@ if exist "%OUTDIR%" rmdir /s /q "%OUTDIR%"
 mkdir "%OUTDIR%"
 
 echo [1/2] 构建同步主程序 lexiang-sync.exe ...
-go build -trimpath -ldflags "-s -w" -o "%OUTDIR%\lexiang-sync.exe" .
+go build -trimpath -ldflags "-H windowsgui -s -w" -o "%OUTDIR%\lexiang-sync.exe" .
 if errorlevel 1 goto fail
 
 echo [2/2] 构建配置生成器 lexiang-config-gen.exe ...
