@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
 cd /d "%~dp0"
 
 set OUTDIR=dist
@@ -8,43 +7,43 @@ set GOOS=windows
 set GOARCH=amd64
 
 echo ============================================
-echo  ä¹äº«åŒæ­¥ æž„å»ºè„šæœ¬
-echo  è¾“å‡ºç›®å½•: %OUTDIR%\
+echo  ÀÖÏíÍ¬²½ ¹¹½¨½Å±¾
+echo  Êä³öÄ¿Â¼: %OUTDIR%\
 echo ============================================
 echo.
 
 where go >nul 2>nul
 if errorlevel 1 (
-    echo [é”™è¯¯] æœªæ‰¾åˆ° go å‘½ä»¤ï¼Œéœ€è¦ Go 1.21+ å¹¶åŠ å…¥ PATH
+    echo [´íÎó] Î´ÕÒµ½ go ÃüÁî£¬ÐèÒª Go 1.21+ ²¢¼ÓÈë PATH
     exit /b 1
 )
-echo [ä¿¡æ¯] ç¼–è¯‘çŽ¯å¢ƒ:
+echo [ÐÅÏ¢] ±àÒë»·¾³:
 go version
 echo.
 
 if exist "%OUTDIR%" rmdir /s /q "%OUTDIR%"
 mkdir "%OUTDIR%"
 
-echo [1/2] æž„å»ºåŒæ­¥ä¸»ç¨‹åº lexiang-sync.exe ...
+echo [1/2] ¹¹½¨Í¬²½Ö÷³ÌÐò lexiang-sync.exe ...
 go build -trimpath -ldflags "-H windowsgui -s -w" -o "%OUTDIR%\lexiang-sync.exe" .
 if errorlevel 1 goto fail
 
-echo [2/2] æž„å»ºé…ç½®ç”Ÿæˆå™¨ lexiang-config-gen.exe ...
+echo [2/2] ¹¹½¨ÅäÖÃÉú³ÉÆ÷ lexiang-config-gen.exe ...
 go build -trimpath -ldflags "-s -w" -o "%OUTDIR%\lexiang-config-gen.exe" .\configgen
 if errorlevel 1 goto fail
 
 echo.
 echo ============================================
-echo  æž„å»ºå®Œæˆï¼Œäº§ç‰©åœ¨ %OUTDIR%\ ç›®å½•:
+echo  ¹¹½¨Íê³É£¬²úÎïÔÚ %OUTDIR%\ Ä¿Â¼:
 echo ============================================
 dir /b "%OUTDIR%"
 echo.
-echo ä½¿ç”¨æ–¹å¼:
-echo   %OUTDIR%\lexiang-config-gen.exe   æµè§ˆå™¨é‡Œç”Ÿæˆ config.json
-echo   %OUTDIR%\lexiang-sync.exe         å¯åŠ¨ç›®å½•åŒæ­¥
+echo Ê¹ÓÃ·½Ê½:
+echo   %OUTDIR%\lexiang-config-gen.exe   ä¯ÀÀÆ÷ÀïÉú³É config.json
+echo   %OUTDIR%\lexiang-sync.exe         Æô¶¯Ä¿Â¼Í¬²½
 exit /b 0
 
 :fail
 echo.
-echo [å¤±è´¥] ç¼–è¯‘æœªé€šè¿‡ï¼Œè¯·æŸ¥çœ‹ä¸Šé¢çš„ Go æŠ¥é”™ä¿¡æ¯
+echo [Ê§°Ü] ±àÒëÎ´Í¨¹ý£¬Çë²é¿´ÉÏÃæµÄ Go ±¨´íÐÅÏ¢
 exit /b 1
